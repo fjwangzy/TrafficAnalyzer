@@ -49,6 +49,7 @@ services:
     entrypoint: [/bin/sh, /opt/traffic-console/entrypoint.sh]
     command: [nginx, -g, "daemon off;"]
     environment:
+      MONITORING_STRATEGY_ENABLED: ${MONITORING_STRATEGY_ENABLED:-false}
       MINEMAP_SDK_BASE_URL: ${MINEMAP_SDK_BASE_URL:-}
       MINEMAP_SERVICE_URL: ${MINEMAP_SERVICE_URL:-}
       MINEMAP_SERVER_DOMAIN: ${MINEMAP_SERVER_DOMAIN:-}

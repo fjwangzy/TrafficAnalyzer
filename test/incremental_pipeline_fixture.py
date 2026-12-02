@@ -93,7 +93,8 @@ if __name__ == "__main__":
     config.pipeline.save_video = False
     config.history_sampling.enabled = True
     config.show_node.imshow = False
-    config.video_saver_node.save_conflict_clips = False
+    config.video_saver_node.save_conflict_clips = True
+    config.video_saver_node.out_folder = str(Path(os.environ["TRAFFIC_FIXTURE_DIR"]) / "evidence")
     config.telemetry.enabled = False
     config.detection_node.weight_pth = "fixture-no-appearance-model.pt"
     config.hydra.run.dir = os.environ["TRAFFIC_FIXTURE_DIR"]

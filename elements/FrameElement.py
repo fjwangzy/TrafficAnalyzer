@@ -72,6 +72,11 @@ class FrameElement:
         self.gimbal_yaw_delta: float = 0.0  # 当前云台偏航 - 首帧云台偏航(度)
         self.gimbal_yaw_initial: float | None = None  # 首帧云台偏航角(度)
         self.is_hovering: bool = False  # 是否悬停
+        self.flight_phase_snapshot: dict | None = None
+        self.motion_policy: dict | None = None
+        self.analytics_schedule: dict | None = None
+        self.analysis_freshness: dict | None = None
+        self.lane_change_diagnostics: dict | None = None
 
         # ── 巡航/悬停融合地理参考 ──
         self.flight_phase: str = "telemetry_unavailable"

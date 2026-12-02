@@ -259,3 +259,33 @@ async def test_replay_does_not_hold_a_departed_vehicle_after_its_journey_ended()
     )
 
     assert replay["tracks"] == []
+
+
+@pytest.mark.asyncio
+async def test_explicit_replay_start_preserves_long_window_and_point_budget():
+    repository = InMemoryReplayRepository([{
+        'id': 'LONG', 'inter_id': 'INT-1', 'status': 'sealed', 'duration_ms': 900000,
+        'journeys': [{'track_id': '1', 'source_runtime_track_ids': ['1'],
+                      'source_point_count': 4, 'retained_point_count': 4,
+                      'sampling': {'algorithm_version': 'event-faithful/v1'}, 'episodes': [], 'maneuvers': [],
+                      'points': [{'offset_ms': t, 'frame_num': n, 'pixel': [n, n], 'enu_m': None,
+                                  'gcj02': None, 'speed': {}, 'quality': {}, 'sampling_boundary': []}
+                                 for n, t in enumerate([0, 15000, 301000, 600000])]}],
+    }])
+    replay = await get_trajectory_replay('INT-1', _request(repository), mission_id='LONG',
+        cursor_sec=600, window_sec=300, window_start_sec=10, max_points=2,
+        page_after=None, track_id=None, behavior=None)
+    assert replay['cursor']['window_start_ms'] == 10000
+    assert replay['cursor']['window_end_ms'] == 600000
+    assert sum(len(track['points']) for track in replay['tracks']) <= 2
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('start', [-1, 601, float('nan'), float('inf')])
+async def test_explicit_replay_start_rejects_invalid_bounds(start):
+    from fastapi import HTTPException
+    with pytest.raises(HTTPException) as error:
+        await get_trajectory_replay('INT-1', _request(InMemoryReplayRepository([])), mission_id='LONG',
+            cursor_sec=600, window_sec=300, window_start_sec=start, max_points=2,
+            page_after=None, track_id=None, behavior=None)
+    assert error.value.status_code == 422

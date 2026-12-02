@@ -7,6 +7,7 @@
   T-203: congestion_index 改为多因子计算 (车辆密度 + 排队 + 低速比例)
 """
 
+from utils_local.analytics_schedule import task_analysis_config
 import base64
 import logging
 import math
@@ -121,6 +122,9 @@ class KafkaProducerNode:
             detector_config = config.get("detection_node", {})
             self.trajectory_archive = MissionTrajectoryArchive(
                 archive_root,
+                lane_inference_config=dict(config.get("trajectory_lane_inference", {})),
+                lane_change_enabled=bool(config.get("lane_change_detection", {}).get("enabled", True)),
+                analysis_config=task_analysis_config(config),
                 sampling_policy=(
                     {
                         **dict(config.get("history_sampling", {})),
@@ -281,7 +285,32 @@ class KafkaProducerNode:
         """Wrap business data in the ADR-019 v1 message envelope."""
         produced_at = datetime.now(UTC)
         telemetry = getattr(frame_element, "telemetry", None) or {}
-        recorded_at = telemetry.get("recorded_at")
+        recording_clock = getattr(self, "_recording_clock", None)
+        if recording_clock is None:
+            import json
+
+            self._recording_clock = recording_clock = json.loads(
+                os.environ.get("RECORDING_CLOCK_JSON") or "{}"
+            )
+        recording_origin = recording_clock.get("capture_origin_utc")
+        media_sec = float(frame_element.timestamp) if recording_origin else None
+        if recording_origin and msg_type == "uav_track_complete":
+            seconds = data.get("trajectory_timestamps_sec") or []
+            if not seconds and data.get("points"):
+                seconds = [point["source_timestamp_sec"] for point in (data["points"][0], data["points"][-1])]
+            if seconds:
+                first_sec, media_sec = float(seconds[0]), float(seconds[-1])
+                data = {
+                    **data,
+                    "started_at": (
+                        datetime.fromisoformat(recording_origin) + timedelta(seconds=first_sec)
+                    ).isoformat(),
+                    "duration_sec": media_sec - first_sec,
+                }
+        recorded_at = (
+            (datetime.fromisoformat(recording_origin) + timedelta(seconds=media_sec)).isoformat()
+            if recording_origin else telemetry.get("recorded_at")
+        )
         occurred_at = recorded_at or produced_at.isoformat()
         if recorded_at and getattr(frame_element, "source_is_realtime", False):
             semantics = "event_time"
@@ -313,6 +342,10 @@ class KafkaProducerNode:
                 dynamic_quality = "unverified"
             elif time_quality == "inferred" and dynamic_quality == "verified":
                 dynamic_quality = "degraded"
+        if msg_type == "uav_enforcement_clue":
+            clue_quality = data.get("quality_status", "unverified")
+            if dynamic_quality != "degraded" or clue_quality != "unverified":
+                dynamic_quality = clue_quality
         envelope_data = {
             "mission_id": getattr(self, "mission_id", None),
             "pipeline_id": getattr(self, "pipeline_id", None),
@@ -320,10 +353,16 @@ class KafkaProducerNode:
             "source_profile_id": getattr(self, "source_profile_id", None),
             **data,
         }
+        if recording_origin:
+            envelope_data["recording_capture_time_source"] = recording_clock["time_source"]
+            source_event_id = envelope_data.get("source_event_id")
+            if msg_type == "uav_enforcement_clue" and source_event_id:
+                identity = f"uav-enforcement:{envelope_data['mission_id']}:{source_event_id}"
+                envelope_data["source_event_id"] = str(uuid.uuid5(uuid.NAMESPACE_URL, identity))
         if getattr(self, "storage_profile", "live") == "replay_v2":
             source_start = getattr(self, "_replay_source_start_sec", None)
             try:
-                source_timestamp = float(frame_element.timestamp)
+                source_timestamp = media_sec if recording_origin else float(frame_element.timestamp)
                 source_start = float(source_start)
             except (TypeError, ValueError) as exc:
                 raise RuntimeError(
@@ -336,7 +375,11 @@ class KafkaProducerNode:
                 raise RuntimeError("replay_v2 source timestamp precedes Mission start")
             envelope_data["offset_ms"] = offset_ms
             basis = getattr(self, '_replay_time_basis', None)
-            if basis is None:
+            if recording_origin:
+                basis = datetime.fromisoformat(recording_origin) + timedelta(seconds=source_start)
+                envelope_data["mission_capture_started_at"] = basis.isoformat()
+                self._replay_time_basis = basis
+            elif basis is None:
                 basis = datetime.fromisoformat(str(occurred_at).replace('Z', '+00:00')) - timedelta(milliseconds=offset_ms)
                 self._replay_time_basis = basis
             occurred_at = (basis + timedelta(milliseconds=offset_ms)).isoformat()
@@ -358,7 +401,10 @@ class KafkaProducerNode:
             "road_data_version": getattr(self, "road_data_version", None),
             "road_context_status": getattr(self, "road_context_status", "missing"),
             "trace_id": str(uuid.uuid4()),
-            "source_time_raw": {"frame_timestamp_sec": frame_element.timestamp},
+            "source_time_raw": {
+                "frame_timestamp_sec": media_sec if recording_origin else frame_element.timestamp,
+                **({"capture_time_source": recording_clock["time_source"]} if recording_origin else {}),
+            },
             "source_time_semantics": semantics,
             "time_quality": time_quality,
             "quality_status": dynamic_quality,
@@ -634,6 +680,9 @@ class KafkaProducerNode:
                     if track.avg_speed_kmh is not None
                     else None
                 ),
+                **({"speed_computed_at": track.speed_computed_at,
+                    "speed_is_current": track.speed_computed_at == float(frame_element.timestamp)}
+                   if getattr(track, "speed_computed_at", None) is not None else {}),
                 "max_speed_kmh": (
                     round(track.max_speed_kmh, 1)
                     if track.max_speed_kmh is not None
@@ -899,8 +948,8 @@ class KafkaProducerNode:
             message["schema_version"] = "uav_replay_mission/v2"
             messages.append([self.mission_topic, message])
             for topic, message in messages:
-                message["occurred_at"] = sealed["ended_at_utc"]
-                message["produced_at"] = sealed["ended_at_utc"]
+                if message["msg_type"] == "uav_replay_mission":
+                    message["occurred_at"] = sealed["ended_at_utc"]
                 message["trace_id"] = str(
                     uuid.uuid5(uuid.NAMESPACE_URL, message["message_id"] + ":trace")
                 )
@@ -993,8 +1042,8 @@ class KafkaProducerNode:
             self.mission_id,
             failure_reason=failure_reason,
         )
-        start = float(manifest.get("observed_start_source_sec") or frame.timestamp)
-        end = float(manifest.get("observed_end_source_sec") or frame.timestamp)
+        start = float(manifest.get("observed_start_source_sec", frame.timestamp))
+        end = float(manifest.get("observed_end_source_sec", frame.timestamp))
         self._replay_source_start_sec = start
         mission_message = self._canonical_envelope(
             "uav_replay_mission",
@@ -1338,6 +1387,10 @@ class KafkaProducerNode:
             data["conflict_count"] = sum(
                 1 for event in (conflicts or []) if is_business_tcc_event(event)
             )
+            data["analytics_schedule"] = getattr(frame_element, "analytics_schedule", None)
+            data["analysis_freshness"] = getattr(frame_element, "analysis_freshness", None)
+            data["motion_policy"] = getattr(frame_element, "motion_policy", None)
+            data["lane_change_diagnostics"] = getattr(frame_element, "lane_change_diagnostics", None)
             data["tcc_diagnostics"] = getattr(frame_element, "tcc_diagnostics", None)
 
             # 扩展字段：无人机位置（运动补偿）

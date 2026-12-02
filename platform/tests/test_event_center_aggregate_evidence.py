@@ -91,6 +91,7 @@ class _Session:
                     SimpleNamespace(
                         id=f"evidence-{event_id}",
                         kind="conflict_detector_frame",
+                        storage_backend="managed",
                         sha256=(str(index) * 64),
                     ),
                     event_id,

@@ -53,7 +53,8 @@ function PixelReplayCanvas({ tracks, label }) {
       padding + (y - minY) / Math.max(maxY - minY, 1) * (height - padding * 2),
     ]
     tracks.forEach((track, index) => {
-      const color = COLORS[index % COLORS.length]
+      const color = COLORS[(track.color_index ?? index) % COLORS.length]
+      context.globalAlpha = track.dimmed ? 0.2 : 1
       splitReplaySegments(track, 'pixel').forEach((segment) => {
         context.beginPath()
         segment.forEach((point, pointIndex) => {
@@ -69,6 +70,7 @@ function PixelReplayCanvas({ tracks, label }) {
         context.fillStyle = color; context.fill()
       })
     })
+    context.globalAlpha = 1
   }, [signature, tracks])
   return <div className='replay-pixel-stage' role='img' aria-label={label || '像素坐标轨迹回放平面'}><canvas ref={canvasRef} /><span>像素坐标回放 · 世界坐标不可用</span></div>
 }
@@ -79,7 +81,7 @@ export function ReplayStage({ coordinateMode, tracks, centerLat, centerLon, labe
       splitReplaySegments(track, 'gcj02').map((segment, segmentIndex) => ({
         ...track,
         id: `${track.track_id}:${segmentIndex}`,
-        color_index: trackIndex,
+        color_index: track.color_index ?? trackIndex,
         trajectory_gcj02: segment.map((point) => point.coordinate),
       }))
     ))

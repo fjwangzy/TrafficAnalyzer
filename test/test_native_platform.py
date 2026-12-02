@@ -16,6 +16,32 @@ native = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(native)
 
 
+def test_native_upgrade_preserves_verified_highgo_target(tmp_path):
+    previous = tmp_path / "previous"
+    (previous / "state").mkdir(parents=True)
+    target = {"DB_HOST": "highgo.example.invalid", "DB_PORT": "5866", "DB_NAME": "ycx_prod",
+              "DB_SCHEMA": "drone", "DB_USER": "sysdba", "DB_SSLMODE": "require"}
+    config = target | {"DB_PASSWORD": "fixture", "DB_DRIVER": "psycopg",
+                       "DB_TIMESCALE_REQUIRED": "false", "DB_AUTO_MIGRATE": "false"}
+    old = {"database_service": None, "environment": config,
+           "database_cutover": {"target": {"endpoint": target}}}
+    old_path = previous / "state/site.json"
+    old_path.write_text(json.dumps(old))
+    state = {"database_service": "road9", "previous_native": str(previous),
+             "environment": {"DB_HOST": "road9", "KAFKA_BOOTSTRAP": "broker:9092"}}
+
+    native.inherit_database_cutover(state)
+
+    assert state["database_service"] is None
+    assert state["environment"] == config | {"KAFKA_BOOTSTRAP": "broker:9092"}
+    assert state["database_cutover"] == old["database_cutover"]
+
+    old["environment"]["DB_HOST"] = "other.example.invalid"
+    old_path.write_text(json.dumps(old))
+    with pytest.raises(ValueError, match="HIGHGO_CUTOVER_CONFIG"):
+        native.inherit_database_cutover(state)
+
+
 @pytest.fixture
 def site(monkeypatch, tmp_path):
     package = tmp_path / "新原生 包"

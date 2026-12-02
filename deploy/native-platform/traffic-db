@@ -1,0 +1,14 @@
+#!/bin/sh
+# Run beside the installed native release or pass its path as the first argument.
+set -eu
+tool=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)
+case "${1:-}" in
+    check|prepare|migrate|verify|switch|-h|--help|'') native="$tool" ;;
+    *) native=$(CDPATH= cd -- "$1" && pwd); shift ;;
+esac
+if [ ! -x "$native/bin/python3" ] || [ ! -f "$native/state/site.json" ]; then
+    echo '用法: ./traffic-db /已安装的原生包目录 {check|prepare|migrate|verify|switch} [选项]' >&2
+    exit 1
+fi
+export PSYCOPG_IMPL=python
+exec "$native/bin/python3" "$tool/highgo_cutover.py" "$native" "$@"

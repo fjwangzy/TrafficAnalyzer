@@ -139,3 +139,11 @@ def test_gcj02_null_current_projection_does_not_reuse_last_valid_position():
     assert not node.process(frame).enforcement_clues
     frame.mature_tracks[31].trajectory_gcj02 = [[117, 37]]
     assert node.process(frame).enforcement_clues[0]["matched_facts"]["coordinate_system"] == "GCJ02"
+
+
+def test_low_missing_and_nonfinite_classification_is_unknown():
+    from types import SimpleNamespace
+    node = EnforcementDetectionNode({})
+    for confidence in (None, 0.79, float('nan'), float('inf'), 1.1):
+        assert node._vehicle_class(SimpleNamespace(yolo_class_name='truck', vehicle_class_confidence=confidence)) == 'unknown'
+    assert node._vehicle_class(SimpleNamespace(yolo_class_name='truck', vehicle_class_confidence=0.8)) == 'truck'

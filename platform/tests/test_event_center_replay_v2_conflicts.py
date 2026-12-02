@@ -47,6 +47,7 @@ def _detector_evidence():
     return SimpleNamespace(
         id="evi-xqh-detector",
         kind="conflict_detector_frame",
+        storage_backend="managed",
         sha256="a1a58957492a461039abb18935e726d9d0f628c965bc1f24837500391a36aecc",
     )
 
@@ -128,7 +129,7 @@ def _assert_xqh_event(event):
     assert payload["ttc_sec"] == pytest.approx(2.25)
     assert payload["pet_sec"] == pytest.approx(0.18)
     assert payload["evidence"] == ["hard_pet", "hard_deceleration"]
-    assert payload["time_quality"] == "verified"
+    assert payload["time_quality"] == "ingest_only"
     assert payload["evidence_status"] == "complete"
 
 

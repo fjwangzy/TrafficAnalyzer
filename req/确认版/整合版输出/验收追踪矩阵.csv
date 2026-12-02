@@ -1,0 +1,27 @@
+﻿case_id,requirement,status,actual_result
+TC-M1-01,M1-01,partial,工程回归通过；600帧真实MPS管道56 PASS/0 FAIL/0 WARN。客户逐项操作尚未全部执行。证据 E-DIR、E-REG。
+TC-M1-02,M1-02,partial,工程回归通过；600帧真实MPS管道56 PASS/0 FAIL/0 WARN。客户逐项操作尚未全部执行。证据 E-DIR、E-REG。
+TC-M1-03,M1-03,partial,工程回归通过；600帧真实MPS管道56 PASS/0 FAIL/0 WARN。客户逐项操作尚未全部执行。证据 E-DIR、E-REG。
+TC-M1-04,M1-04,partial,工程回归通过；600帧真实MPS管道56 PASS/0 FAIL/0 WARN。客户逐项操作尚未全部执行。证据 E-DIR、E-REG。
+TC-M2-01,M2-01,partial,换道四向回归、归档行为及采样测试通过；真实冲突证据哈希核验。换道正例页面链路仍待完整验收。证据 E-REG、E-DATA。
+TC-M2-02,M2-02,partial,换道四向回归、归档行为及采样测试通过；真实冲突证据哈希核验。换道正例页面链路仍待完整验收。证据 E-REG、E-DATA。
+TC-M2-03,M2-03,partial,换道四向回归、归档行为及采样测试通过；真实冲突证据哈希核验。换道正例页面链路仍待完整验收。证据 E-REG、E-DATA。
+TC-M2-04,M2-04,partial,换道四向回归、归档行为及采样测试通过；真实冲突证据哈希核验。换道正例页面链路仍待完整验收。证据 E-REG、E-DATA。
+TC-M3-01,M3-01,partial,真实MP4/SRT导入6帧，距离/面积、3类构造标注、退回/复核/报告API流程已执行；报告含3标注/14条修订。PDF已嵌入中文字库并完成两页渲染。证据 E-DATA。
+TC-M3-02,M3-02,partial,真实MP4/SRT导入6帧，距离/面积、3类构造标注、退回/复核/报告API流程已执行；报告含3标注/14条修订。PDF已嵌入中文字库并完成两页渲染。证据 E-DATA。
+TC-M3-03,M3-03,partial,真实MP4/SRT导入6帧，距离/面积、3类构造标注、退回/复核/报告API流程已执行；报告含3标注/14条修订。PDF已嵌入中文字库并完成两页渲染。证据 E-DATA。
+TC-M3-04,M3-04,partial,真实MP4/SRT导入6帧，距离/面积、3类构造标注、退回/复核/报告API流程已执行；报告含3标注/14条修订。PDF已嵌入中文字库并完成两页渲染。证据 E-DATA。
+TC-M4-01,M4-01,partial,已补齐4条候选、2条规则及复核状态；真实页面验证原因必填和鉴权证据读取。分类与阈值工程回归通过；业务事实构造来源另记。证据 E-UI、E-DATA、E-REG。
+TC-M4-02,M4-02,partial,已补齐4条候选、2条规则及复核状态；真实页面验证原因必填和鉴权证据读取。分类与阈值工程回归通过；业务事实构造来源另记。证据 E-UI、E-DATA、E-REG。
+TC-M4-03,M4-03,partial,已补齐4条候选、2条规则及复核状态；真实页面验证原因必填和鉴权证据读取。分类与阈值工程回归通过；业务事实构造来源另记。证据 E-UI、E-DATA、E-REG。
+TC-M4-04,M4-04,partial,已补齐4条候选、2条规则及复核状态；真实页面验证原因必填和鉴权证据读取。分类与阈值工程回归通过；业务事实构造来源另记。证据 E-UI、E-DATA、E-REG。
+TC-PERF-01,配套要求,partial,600轨迹组件字段哈希一致；360秒运行有效提交水位330.49秒，完成6.63FPS、后半段6.96FPS；队列深度缺测，门禁未评估。三组及两小时、现场未完成。证据E-PERF。
+TC-LOAD-01,配套要求,partial,600轨迹×60帧组件负载通过；逐档整系统压力及两小时长稳未执行，尚未通过。证据 E-PERF。
+TC-AUTH-01,配套要求,partial,本机API及浏览器管理员登录成功；权限回归通过。失效/停用/越权客户操作矩阵待补。证据 E-UI、E-REG。
+TC-SEC-01,配套要求,partial,证据哈希、修订冲突及权限工程回归通过；完整真实页面异常输入矩阵待补。证据 E-REG。
+TC-SEC-02,配套要求,partial,证据哈希、修订冲突及权限工程回归通过；完整真实页面异常输入矩阵待补。证据 E-REG。
+TC-VIRUS-01,配套要求,blocked,受阻：未提供使用单位认可的扫描工具和病毒库；未判定通过。
+TC-CONFIG-01,配套要求,partial,原生arm64/MPS，road9、Kafka、Timescale及ready检查通过；现场NPU与版本配置待验。证据 E-CONFIG。
+TC-INSTALL-01,配套要求,partial,本机隔离初始化及业务联调通过；完整新ARM64候选包安装、重复初始化与现场安装尚未验收。证据 E-ISO。
+TC-INTEG-01,配套要求,partial,随机Compose项目/独立卷的四worker→Kafka→PG联调通过；journal重建/截断拒绝回归通过。真实素材全片及完整故障补偿矩阵待补。证据 E-ISO、E-REG。
+TC-INTEG-02,配套要求,partial,随机Compose项目/独立卷的四worker→Kafka→PG联调通过；journal重建/截断拒绝回归通过。真实素材全片及完整故障补偿矩阵待补。证据 E-ISO、E-REG。

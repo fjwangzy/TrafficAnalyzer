@@ -36,3 +36,5 @@ docker compose --env-file .env.hg -f docker-compose.hg.yaml run --rm --no-deps p
 
 HG初始化及应用切换只能在目标检查、备份和数据对账完成后进行；切回HG后临时PG目录和备份继续保留以便回退。
 主`.env`与`.env.hg`均含生产凭据，请私密保管。
+
+现有 Platform 如已改为 `./traffic` 管理的原生部署，使用 [原生生产 PG 到瀚高迁移工具](../../docs/HIGHGO_MIGRATION_20261202.md)。以上旧 Compose 命令只适用于历史部署拓扑。

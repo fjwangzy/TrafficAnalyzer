@@ -183,6 +183,7 @@ class ConflictEvent(_MessageFact, Base):
     mission_id: Mapped[str | None] = mapped_column(String(80), nullable=True, index=True)
     pipeline_id: Mapped[str | None] = mapped_column(String(80), nullable=True, index=True)
     source_profile_id: Mapped[str | None] = mapped_column(String(80), nullable=True, index=True)
+    superseded_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
     motor_id: Mapped[str | None] = mapped_column(String(100), nullable=True)
     non_motor_id: Mapped[str | None] = mapped_column(String(100), nullable=True)
     severity: Mapped[str | None] = mapped_column(String(24), nullable=True)

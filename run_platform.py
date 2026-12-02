@@ -19,6 +19,9 @@ def configure_environment() -> None:
     os.environ.setdefault("SERVICE_PORT", "8000")
     if os.environ.get("DEPLOYMENT_MODE", "local") == "local":
         os.environ.setdefault("APP_RUNTIME_PROFILE", "replay_v2")
+        if sys.platform == "darwin":
+            egress = os.environ.setdefault("PIPELINE_EGRESS_ENABLED", "true")
+            os.environ.setdefault("HISTORY_SAMPLING_ENABLED", egress)
     existing_pythonpath = os.environ.get("PYTHONPATH", "")
     python_paths = [str(PROJECT_ROOT)]
     if existing_pythonpath:

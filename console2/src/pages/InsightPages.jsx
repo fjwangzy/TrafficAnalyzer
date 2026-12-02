@@ -1,3 +1,4 @@
+import { LaneChangeOutput } from '../components/ModelOutputs'
 import { useEffect, useMemo, useRef, useState } from 'react'
 import { createPortal } from 'react-dom'
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query'
@@ -357,6 +358,8 @@ function replayTime(value) {
 }
 
 export function GisPage() {
+  const [exportingGeoJSON, setExportingGeoJSON] = useState(false)
+  const [exportGeoJSONError, setExportGeoJSONError] = useState(null)
   const location = useLocation()
   const navigate = useNavigate()
   const search = new URLSearchParams(location.search)
@@ -370,6 +373,7 @@ export function GisPage() {
   const [behavior, setBehavior] = useState(search.get('behavior') || 'all')
   const [selectedMovement, setSelectedMovement] = useState(search.get('movement_key'))
   const [selectedTrackId, setSelectedTrackId] = useState(search.get('track_id'))
+  const [focusedYoloClassId, setFocusedYoloClassId] = useState(search.get('focus_yolo_class_id'))
   const [analysisTab, setAnalysisTab] = useState(['movement', 'class', 'track'].includes(search.get('analysis_tab')) ? search.get('analysis_tab') : 'movement')
   const [movementSort, setMovementSort] = useState(MOVEMENT_SORTS.includes(search.get('movement_sort')) ? search.get('movement_sort') : 'business')
   const initialCursorMs = Math.max(0, Number(search.get('cursor_ms')) || 0)
@@ -411,6 +415,15 @@ export function GisPage() {
     }
   }, [availableMissions, missionId])
 
+  const selectTrajectoryDirection = (value) => {
+    setTurnBehavior(value === 'lane_change' ? 'all' : value)
+    setBehavior((current) => value === 'lane_change' ? 'lane_change' : current === 'lane_change' ? 'all' : current)
+    setSelectedTrackId(null)
+    setSelectedMovement(null)
+    setFocusedYoloClassId(null)
+    setPlaying(false)
+  }
+
   const scopeKey = [selectedId, period, missionId, sourceProfileId, vehicleClass, yoloClassId, turnBehavior].join('|')
   const previousScopeKey = useRef(scopeKey)
   useEffect(() => {
@@ -422,6 +435,7 @@ export function GisPage() {
     setRequestedWindowStartMs(0)
     setSelectedMovement(null)
     setSelectedTrackId(null)
+    setFocusedYoloClassId(null)
     setPlaying(false)
   }, [scopeKey])
 
@@ -441,6 +455,7 @@ export function GisPage() {
     setOptional('turn_behavior', turnBehavior)
     setOptional('movement_key', selectedMovement, null)
     setOptional('track_id', selectedTrackId, null)
+    setOptional('focus_yolo_class_id', focusedYoloClassId, null)
     setOptional('analysis_tab', analysisTab === 'movement' ? null : analysisTab, null)
     setOptional('movement_sort', movementSort === 'business' ? null : movementSort, null)
     setOptional('playback_speed', playbackSpeed === 1 ? null : String(playbackSpeed), null)
@@ -454,7 +469,7 @@ export function GisPage() {
     if (nextSearch !== location.search.replace(/^\?/, '')) {
       navigate(`${location.pathname}?${nextSearch}`, { replace: true })
     }
-  }, [analysisTab, behavior, location.pathname, location.search, missionId, movementSort, navigate, period, playbackSpeed, requestedCursorMs, requestedWindowStartMs, selectedId, selectedMovement, selectedTrackId, sourceProfileId, turnBehavior, vehicleClass, yoloClassId])
+  }, [analysisTab, behavior, focusedYoloClassId, location.pathname, location.search, missionId, movementSort, navigate, period, playbackSpeed, requestedCursorMs, requestedWindowStartMs, selectedId, selectedMovement, selectedTrackId, sourceProfileId, turnBehavior, vehicleClass, yoloClassId])
 
   const selectedMission = availableMissions.find((item) => item.mission_id === missionId) || null
   const durationMs = Number(selectedMission?.duration_ms || 0)
@@ -469,20 +484,19 @@ export function GisPage() {
   }, [durationMs, missionId])
   const replayQuery = useQuery({
     queryKey: [
-      'trajectory-replay-v2', selected?.id, missionId, requestedWindowStartMs, requestedCursorMs, selectedTrackId,
-      behavior, vehicleClass, yoloClassId, turnBehavior, selectedMovement,
+      'trajectory-replay-v2', selected?.id, missionId, requestedWindowStartMs, requestedCursorMs,
+      behavior, vehicleClass, yoloClassId, turnBehavior,
     ],
     queryFn: () => platformApi.trajectoryReplay(selected.id, {
       mission_id: missionId,
       cursor_sec: requestedCursorMs / 1000,
-      window_sec: Math.max(REPLAY_MIN_WINDOW_MS, requestedCursorMs - requestedWindowStartMs) / 1000,
+      window_sec: Math.min(REPLAY_MAX_WINDOW_MS, Math.max(REPLAY_MIN_WINDOW_MS, requestedCursorMs - requestedWindowStartMs)) / 1000,
+      ...(requestedCursorMs - requestedWindowStartMs > REPLAY_MAX_WINDOW_MS ? { window_start_sec: requestedWindowStartMs / 1000 } : {}),
       max_points: 5000,
-      ...(selectedTrackId ? { track_id: selectedTrackId } : {}),
       ...(behavior !== 'all' ? { behavior } : {}),
       ...(vehicleClass !== 'all' ? { vehicle_class: vehicleClass } : {}),
       ...(yoloClassId !== 'all' ? { yolo_class_id: Number(yoloClassId) } : {}),
       ...(turnBehavior !== 'all' ? { turn_behavior: turnBehavior } : {}),
-      ...(selectedMovement ? { movement_key: selectedMovement } : {}),
     }),
     refetchInterval: selectedMission?.status === 'sealed' ? false : 5000,
     enabled: Boolean(selected?.id && missionId && missionId !== 'all'),
@@ -496,17 +510,13 @@ export function GisPage() {
     if (!playing || missionId === 'all' || durationMs <= 0) return undefined
     const timer = window.setInterval(() => {
       if (replayQuery.isFetching) return
-      const windowSpanMs = Math.max(REPLAY_MIN_WINDOW_MS, requestedCursorMs - requestedWindowStartMs)
       const next = Math.min(durationMs, requestedCursorMs + REPLAY_STEP_MS * playbackSpeed)
-      const nextWindowStart = Math.max(0, next - windowSpanMs)
       setCursorMs(next)
       setRequestedCursorMs(next)
-      setWindowStartMs(nextWindowStart)
-      setRequestedWindowStartMs(nextWindowStart)
       if (next >= durationMs) setPlaying(false)
     }, REPLAY_STEP_MS)
     return () => window.clearInterval(timer)
-  }, [durationMs, missionId, playbackSpeed, playing, replayQuery.isFetching, requestedCursorMs, requestedWindowStartMs])
+  }, [durationMs, missionId, playbackSpeed, playing, replayQuery.isFetching, requestedCursorMs])
 
   const tracks = (replay.tracks || []).map((track) => {
     const points = track.points || []
@@ -539,7 +549,11 @@ export function GisPage() {
     ))),
     ...missionConflicts.map((item) => ({ kind: 'conflict', start_offset_ms: item.offset_ms ?? 0 })),
   ]
-  const selectedTrack = tracks.find((item) => item.id === selectedTrackId) || tracks[0] || null
+  const hasFocus = Boolean(selectedTrackId || selectedMovement || focusedYoloClassId)
+  const matchesFocus = (track) => selectedTrackId ? track.id === selectedTrackId
+    : selectedMovement ? track.movement_key === selectedMovement
+      : focusedYoloClassId ? String(track.yolo_class_id ?? 'unknown') === focusedYoloClassId : true
+  const selectedTrack = tracks.find(matchesFocus) || (hasFocus ? null : tracks[0]) || null
   const movementColor = new Map((analysis.movement_ranking || []).map((item, index) => [item.movement_key, index % MOVEMENT_COLORS.length]))
   const sortedMovements = useMemo(() => {
     const movements = analysis.movement_ranking || []
@@ -556,7 +570,11 @@ export function GisPage() {
       return originalIndex.get(left.movement_key) - originalIndex.get(right.movement_key)
     })
   }, [analysis.movement_ranking, movementSort])
-  const mapTracks = tracks.map((track) => ({ ...track, color_index: movementColor.get(track.movement_key) || 0, selected: track.id === selectedTrack?.id }))
+  const mapTracks = tracks.map((track) => ({
+    ...track, color_index: movementColor.get(track.movement_key) || 0,
+    selected: hasFocus ? matchesFocus(track) : track.id === selectedTrack?.id,
+    dimmed: hasFocus && !matchesFocus(track),
+  }))
   const selectIntersection = (item) => {
     if (!item) return
     setSelectedId(item.id)
@@ -567,6 +585,20 @@ export function GisPage() {
   const toggleMovement = (movementKey) => {
     setSelectedMovement((value) => value === movementKey ? null : movementKey)
     setSelectedTrackId(null)
+    setFocusedYoloClassId(null)
+    setPlaying(false)
+  }
+  const toggleRawClass = (classId) => {
+    const key = String(classId ?? 'unknown')
+    setFocusedYoloClassId((value) => value === key ? null : key)
+    setSelectedMovement(null)
+    setSelectedTrackId(null)
+    setPlaying(false)
+  }
+  const selectTrack = (trackId) => {
+    setSelectedTrackId((value) => value === trackId ? null : trackId)
+    setSelectedMovement(null)
+    setFocusedYoloClassId(null)
     setPlaying(false)
   }
   const togglePlayback = () => {
@@ -576,15 +608,14 @@ export function GisPage() {
     }
     if (missionId === 'all' || durationMs <= 0) return
     if (cursorMs >= durationMs) {
-      setCursorMs(0)
-      setRequestedCursorMs(0)
-      setWindowStartMs(0)
-      setRequestedWindowStartMs(0)
+      const restart = Math.min(durationMs, windowStartMs + REPLAY_MIN_WINDOW_MS)
+      setCursorMs(restart)
+      setRequestedCursorMs(restart)
     }
     setPlaying(true)
   }
-  const clampTimelineStart = (value) => Math.max(Math.max(0, cursorMs - REPLAY_MAX_WINDOW_MS), Math.min(Math.max(0, cursorMs - REPLAY_MIN_WINDOW_MS), Number(value) || 0))
-  const clampTimelineEnd = (value) => Math.min(Math.min(durationMs, windowStartMs + REPLAY_MAX_WINDOW_MS), Math.max(Math.min(durationMs, windowStartMs + REPLAY_MIN_WINDOW_MS), Number(value) || 0))
+  const clampTimelineStart = (value) => Math.max(0, Math.min(Math.max(0, cursorMs - REPLAY_MIN_WINDOW_MS), Number(value) || 0))
+  const clampTimelineEnd = (value) => Math.min(durationMs, Math.max(Math.min(durationMs, windowStartMs + REPLAY_MIN_WINDOW_MS), Number(value) || 0))
   const previewTimelineStart = (event) => {
     const next = clampTimelineStart(event.target.value)
     setWindowStartMs(next)
@@ -631,18 +662,44 @@ export function GisPage() {
     spatial_coverage_ratio: missionId === 'all' ? null : selectedMission?.coordinate_coverage_ratio ?? analysis.quality?.spatial_coverage_ratio,
   }
 
+  const exportMissionGeoJSON = async () => {
+    if (!selected?.id || !missionId || missionId === 'all' || exportingGeoJSON) return
+    const exportMissionId = missionId
+    setExportingGeoJSON(true)
+    setExportGeoJSONError(null)
+    try {
+      const blob = await platformApi.exportTrajectoryGeoJSON(selected.id, exportMissionId)
+      const url = URL.createObjectURL(blob)
+      const link = document.createElement('a')
+      link.href = url
+      link.download = `trajectories-gcj02-${exportMissionId.replace(/[^a-zA-Z0-9_-]/g, '_')}.geojson`
+      document.body.appendChild(link)
+      link.click()
+      link.remove()
+      setTimeout(() => URL.revokeObjectURL(url), 1000)
+    } catch (error) {
+      setExportGeoJSONError(apiErrorMessage(error, '轨迹导出失败，请稍后重试'))
+    } finally {
+      setExportingGeoJSON(false)
+    }
+  }
+
   return <AppShell pageTitle='轨迹研判'>
     <PageHeader eyebrow='交通运行诊断' title='历史轨迹分析' description='目标轨迹结束并入库后即可回放；运行中与中断任务展示已入库部分，任务完成后提供完整复盘。' meta={`${periodLabel} · ${trajectoryResult}`} />
-    <FilterBar result={`${intersectionResult} · ${trajectoryResult}`} onReset={() => { setMissionId('all'); setSourceProfileId('all'); setVehicleClass('all'); setYoloClassId('all'); setTurnBehavior('all'); setBehavior('all'); setSelectedMovement(null); setSelectedTrackId(null); setMovementSort('business'); setCursorMs(0); setRequestedCursorMs(0); setWindowStartMs(0); setRequestedWindowStartMs(0) }}>
+    <FilterBar result={`${intersectionResult} · ${trajectoryResult}`} onReset={() => { setMissionId('all'); setSourceProfileId('all'); setVehicleClass('all'); setYoloClassId('all'); setTurnBehavior('all'); setBehavior('all'); setSelectedMovement(null); setSelectedTrackId(null); setFocusedYoloClassId(null); setMovementSort('business'); setCursorMs(0); setRequestedCursorMs(0); setWindowStartMs(0); setRequestedWindowStartMs(0) }}>
       <label>路口<select aria-label='路口' value={selected?.id || ''} onChange={(event) => selectIntersection(projectIntersections.find((item) => item.id === event.target.value))}>{projectIntersections.map((item) => <option key={item.id} value={item.id}>{item.name}</option>)}</select></label>
       <label>任务<select aria-label='轨迹任务' value={missionId} onChange={(event) => { setMissionId(event.target.value); setSelectedTrackId(null); setSelectedMovement(null); setCursorMs(0); setRequestedCursorMs(0); setWindowStartMs(0); setRequestedWindowStartMs(0); setPlaying(false) }}><option value='all'>全部任务（仅汇总）</option>{availableMissions.map((item) => <option key={item.mission_id} value={item.mission_id}>{item.mission_id}{item.status === 'sealed' ? ' · 完整' : ' · 部分数据'}</option>)}</select></label>
       <label>数据源<select aria-label='轨迹数据源' value={sourceProfileId} onChange={(event) => setSourceProfileId(event.target.value)}><option value='all'>全部数据源</option>{missionSources.map((profileId) => <option key={profileId} value={profileId}>{profileId}</option>)}</select></label>
       <label>业务车型<select aria-label='车辆类型' value={vehicleClass} onChange={(event) => setVehicleClass(event.target.value)}><option value='all'>全部车型</option><option value='motor'>机动车</option><option value='non_motor'>非机动车</option><option value='unknown'>未分类</option></select></label>
       <label>原始 YOLO<select aria-label='原始 YOLO 分类' value={yoloClassId} onChange={(event) => setYoloClassId(event.target.value)}><option value='all'>全部原始类别</option>{(analysis.class_summary?.yolo || []).map((item) => <option key={`${item.class_id}-${item.class_name}`} value={String(item.class_id)}>#{item.class_id} {item.class_name || 'unknown'}</option>)}</select></label>
-      <label>方向<select aria-label='转向类型' value={turnBehavior} onChange={(event) => setTurnBehavior(event.target.value)}><option value='all'>全部方向</option><option value='straight'>直行</option><option value='left_turn'>左转</option><option value='right_turn'>右转</option><option value='u_turn'>掉头</option></select></label>
-      <label>行为<select aria-label='轨迹行为' value={behavior} onChange={(event) => setBehavior(event.target.value)}><option value='all'>全部行为</option><option value='moving'>行驶</option><option value='stopped'>停车</option><option value='releasing'>启动释放</option><option value='standing_queue'>排队</option><option value='queue_release'>队列释放</option><option value='geometric_u_turn'>几何掉头</option></select></label>
+      <label>方向<select aria-label='转向类型' value={turnBehavior === 'all' && behavior === 'lane_change' ? 'lane_change' : turnBehavior} onChange={(event) => selectTrajectoryDirection(event.target.value)}><option value='all'>全部方向</option><option value='straight'>直行</option><option value='left_turn'>左转</option><option value='right_turn'>右转</option><option value='u_turn'>掉头</option><option value='lane_change'>换道</option></select></label>
+      <label>行为<select aria-label='轨迹行为' value={behavior} onChange={(event) => setBehavior(event.target.value)}><option value='all'>全部行为</option><option value='moving'>行驶</option><option value='stopped'>停车</option><option value='releasing'>启动释放</option><option value='standing_queue'>排队</option><option value='queue_release'>队列释放</option><option value='geometric_u_turn'>几何掉头</option><option value='lane_change'>换道</option></select></label>
       <label>时间窗口<select aria-label='时间窗口' value={period} onChange={(event) => selectPeriod(event.target.value)}><option value='latest30m'>最新数据段 30 分钟</option><option value='all'>全部验收数据</option><option value='1h'>当前时间最近 1 小时</option><option value='24h'>当前时间最近 24 小时</option></select></label>
+    <button type='button' disabled={!selected?.id || !missionId || missionId === 'all' || exportingGeoJSON} onClick={exportMissionGeoJSON} title='导出所选任务全部已入库轨迹（GCJ-02），不受当前时间窗口和筛选条件限制'>
+      <DownloadSimple size={16} />{exportingGeoJSON ? '正在导出任务轨迹…' : '导出任务轨迹 GeoJSON'}
+    </button>
     </FilterBar>
+    {exportGeoJSONError && <p role='alert'>{exportGeoJSONError}</p>}
     {loading && !replayQuery.data && <QualityNotice tone='info' title='正在建立研判窗口'>{intersectionsQuery.isLoading ? '正在读取项目路口。' : '正在读取已入库轨迹、流向与冲突事实。'}</QualityNotice>}
     {error && <QualityNotice tone='warning' title='历史轨迹分析不可用'>{apiErrorMessage(error)} <button className='secondary-button' onClick={() => { intersectionsQuery.refetch(); missionsQuery.refetch(); replayQuery.refetch() }}>重新加载</button></QualityNotice>}
     {!loading && !error && !selected && <QualityNotice tone='info' title='暂无路口'>尚未登记项目路口。</QualityNotice>}
@@ -666,7 +723,7 @@ export function GisPage() {
             <div className='timeline-actions'><button className='timeline-play' disabled={missionId === 'all' || durationMs <= 0} title={missionId === 'all' ? '请选择单个回放任务' : ''} aria-label={playing ? '暂停历史回放' : '播放历史回放'} onClick={togglePlayback}>{playing ? <Pause size={14} weight='fill' /> : <Play size={14} weight='fill' />}</button><select aria-label='回放速度' value={String(playbackSpeed)} onChange={(event) => setPlaybackSpeed(Number(event.target.value))}><option value='0.5'>0.5×</option><option value='1'>1×</option><option value='2'>2×</option><option value='4'>4×</option></select></div>
             <div className='timeline-window'><strong>{replayTime(windowStartMs)}</strong><span>—</span><strong>{replayTime(cursorMs)}</strong><small>选择窗口 · 总长 {replayTime(durationMs)}</small></div>
             <div className='timeline-control timeline-control-dual'>
-              <div className='timeline-bars replay-events'>{timelineEvents.map((item, index) => <i key={`${item.kind}-${item.start_offset_ms}-${index}`} className={`replay-event ${item.kind}`} title={item.kind} style={{ left: `${durationMs ? item.start_offset_ms / durationMs * 100 : 0}%` }} />)}</div>
+              <div className='timeline-bars replay-events'>{timelineEvents.map((item, index) => <i key={`${item.kind}-${item.start_offset_ms}-${index}`} className={`replay-event ${item.kind}`} title={item.kind === 'lane_change' ? '换道' : item.kind} style={{ left: `${durationMs ? item.start_offset_ms / durationMs * 100 : 0}%` }} />)}</div>
               <span className='timeline-window-selection' style={{ left: `${durationMs ? windowStartMs / durationMs * 100 : 0}%`, width: `${durationMs ? Math.max(0, cursorMs - windowStartMs) / durationMs * 100 : 0}%` }} />
               <input className='timeline-range-input start' style={{ zIndex: 4 }} aria-label='回放窗口开始时间' type='range' min='0' max={String(durationMs)} step='100' value={Math.min(windowStartMs, durationMs)} disabled={missionId === 'all'} onPointerDown={(event) => startTimelineDrag('start', event)} onPointerUp={(event) => commitTimelineDrag('start', event)} onPointerCancel={(event) => commitTimelineDrag('start', event)} onBlur={(event) => commitTimelineDrag('start', event)} onChange={previewTimelineStart} />
               <input className='timeline-range-input end' aria-label='任务回放时间' type='range' min='0' max={String(durationMs)} step='100' value={Math.min(cursorMs, durationMs)} disabled={missionId === 'all'} onPointerDown={(event) => startTimelineDrag('end', event)} onPointerUp={(event) => commitTimelineDrag('end', event)} onPointerCancel={(event) => commitTimelineDrag('end', event)} onBlur={(event) => commitTimelineDrag('end', event)} onChange={previewTimelineCursor} />
@@ -676,19 +733,19 @@ export function GisPage() {
         </section>
         <aside className='trajectory-analysis-sidebar'>
           <div className='analysis-tabs' role='tablist' aria-label='轨迹研判维度'><button role='tab' aria-selected={analysisTab === 'movement'} className={analysisTab === 'movement' ? 'active' : ''} onClick={() => setAnalysisTab('movement')}>流向排名</button><button role='tab' aria-selected={analysisTab === 'class'} className={analysisTab === 'class' ? 'active' : ''} onClick={() => setAnalysisTab('class')}>原始分类</button><button role='tab' aria-selected={analysisTab === 'track'} className={analysisTab === 'track' ? 'active' : ''} onClick={() => setAnalysisTab('track')}>代表轨迹</button></div>
-          {analysisTab === 'movement' && <div className='movement-ranking' role='tabpanel'><div className='analysis-sidebar-intro'><strong>流向排名</strong><span>有效流向优先；可切换车辆数、均速和冲突排序，当前筛选保持不变。</span></div><div className='movement-sort' role='group' aria-label='流向排序'><button aria-label='按业务优先级排序' aria-pressed={movementSort === 'business'} onClick={() => setMovementSort('business')}>业务优先</button><button aria-label='按车辆数排序' aria-pressed={movementSort === 'vehicle_count'} onClick={() => setMovementSort('vehicle_count')}>车辆数</button><button aria-label='按均速排序' aria-pressed={movementSort === 'avg_speed'} onClick={() => setMovementSort('avg_speed')}>均速</button><button aria-label='按冲突排序' aria-pressed={movementSort === 'conflict'} onClick={() => setMovementSort('conflict')}>冲突</button></div>{sortedMovements.map((item, index) => <button key={item.movement_key} className={selectedMovement === item.movement_key ? 'selected' : ''} aria-label={`${item.movement_label} ${item.vehicle_count} 辆`} onClick={() => toggleMovement(item.movement_key)}><b>{index + 1}</b><i style={{ background: MOVEMENT_COLORS[movementColor.get(item.movement_key) || 0] }} /><div><strong>{item.movement_label}</strong><span>{MOVEMENT_SOURCE_LABELS[item.movement_source] || item.movement_source} · {item.avg_speed_kmh ?? '—'} km/h · P85 {item.p85_speed_kmh ?? '—'}</span></div><em>{item.vehicle_count}<small>辆</small></em><mark className={item.conflict_count ? 'risk' : ''}>{item.conflict_count} 冲突</mark></button>)}</div>}
-          {analysisTab === 'class' && <div className='class-analysis'><div className='analysis-sidebar-intro'><strong>原始目标分类</strong><span>保留 YOLO 输出并与业务车型并列，便于发现映射偏差。</span></div><h4>业务分类</h4>{(analysis.class_summary?.business || []).map((item) => <div className='class-row' key={item.class_name}><span>{BUSINESS_CLASS_LABELS[item.class_name] || item.class_name}</span><strong>{item.count}</strong></div>)}<h4>检测器原始分类</h4>{(analysis.class_summary?.yolo || []).map((item) => <button className='class-row raw' key={`${item.class_id}-${item.class_name}`} onClick={() => setYoloClassId(String(item.class_id))}><span><b>YOLO {item.class_name || 'unknown'}</b><small>class #{item.class_id ?? '—'}</small></span><strong>{item.count}</strong><em>{item.model_id || '模型版本缺失'}</em></button>)}{analysis.class_summary?.unknown_yolo_name_count > 0 && <QualityNotice tone='warning' title='原始类名缺失'>{analysis.class_summary.unknown_yolo_name_count} 条轨迹仅有 class id。</QualityNotice>}</div>}
-          {analysisTab === 'track' && <div className='representative-tracks'><div className='analysis-sidebar-intro'><strong>当前 Mission 轨迹</strong><span>点击后在地图高亮，并展示封存速度、采样和 Runtime Track 谱系。</span></div>{tracks.slice(0, 20).map((track) => <button key={track.id} className={selectedTrack?.id === track.id ? 'selected' : ''} onClick={() => setSelectedTrackId(track.id)}><i style={{ background: MOVEMENT_COLORS[movementColor.get(track.movement_key) || 0] }} /><div><strong>Track #{track.track_id}</strong><span>{track.current_state} · {track.avg_speed_kmh ?? '—'} km/h</span><small>{trackLineageLabel(track)}</small><small>YOLO {track.yolo_class_name || 'unknown'} #{track.yolo_class_id ?? '—'} → {BUSINESS_CLASS_LABELS[track.vehicle_class] || track.vehicle_class || 'unknown'}</small></div></button>)}</div>}
+          {analysisTab === 'movement' && <div className='movement-ranking' role='tabpanel'><div className='analysis-sidebar-intro'><strong>流向排名</strong><span>有效流向优先；可切换车辆数、均速和冲突排序，当前筛选保持不变。</span></div><div className='movement-sort' role='group' aria-label='流向排序'><button aria-label='按业务优先级排序' aria-pressed={movementSort === 'business'} onClick={() => setMovementSort('business')}>业务优先</button><button aria-label='按车辆数排序' aria-pressed={movementSort === 'vehicle_count'} onClick={() => setMovementSort('vehicle_count')}>车辆数</button><button aria-label='按均速排序' aria-pressed={movementSort === 'avg_speed'} onClick={() => setMovementSort('avg_speed')}>均速</button><button aria-label='按冲突排序' aria-pressed={movementSort === 'conflict'} onClick={() => setMovementSort('conflict')}>冲突</button></div>{sortedMovements.map((item, index) => <button key={item.movement_key} className={selectedMovement === item.movement_key ? 'selected' : ''} aria-pressed={selectedMovement === item.movement_key} aria-label={`${item.movement_label} ${item.vehicle_count} 辆`} onClick={() => toggleMovement(item.movement_key)}><b>{index + 1}</b><i style={{ background: MOVEMENT_COLORS[movementColor.get(item.movement_key) || 0] }} /><div><strong>{item.movement_label}</strong><span>{MOVEMENT_SOURCE_LABELS[item.movement_source] || item.movement_source} · {item.avg_speed_kmh ?? '—'} km/h · P85 {item.p85_speed_kmh ?? '—'}</span></div><em>{item.vehicle_count}<small>辆</small></em><mark className={item.conflict_count ? 'risk' : ''}>{item.conflict_count} 冲突</mark></button>)}</div>}
+          {analysisTab === 'class' && <div className='class-analysis'><div className='analysis-sidebar-intro'><strong>原始目标分类</strong><span>保留 YOLO 输出并与业务车型并列，便于发现映射偏差。</span></div><h4>业务分类</h4>{(analysis.class_summary?.business || []).map((item) => <div className='class-row' key={item.class_name}><span>{BUSINESS_CLASS_LABELS[item.class_name] || item.class_name}</span><strong>{item.count}</strong></div>)}<h4>检测器原始分类</h4>{(analysis.class_summary?.yolo || []).map((item) => <button className={`class-row raw${focusedYoloClassId === String(item.class_id ?? 'unknown') ? ' selected' : ''}`} aria-pressed={focusedYoloClassId === String(item.class_id ?? 'unknown')} key={`${item.class_id}-${item.class_name}`} onClick={() => toggleRawClass(item.class_id)}><span><b>YOLO {item.class_name || 'unknown'}</b><small>class #{item.class_id ?? '—'}</small></span><strong>{item.count}</strong><em>{item.model_id || '模型版本缺失'}</em></button>)}{analysis.class_summary?.unknown_yolo_name_count > 0 && <QualityNotice tone='warning' title='原始类名缺失'>{analysis.class_summary.unknown_yolo_name_count} 条轨迹仅有 class id。</QualityNotice>}</div>}
+          {analysisTab === 'track' && <div className='representative-tracks'><div className='analysis-sidebar-intro'><strong>当前 Mission 轨迹</strong><span>点击后在地图高亮，并展示封存速度、采样和 Runtime Track 谱系。</span></div>{tracks.slice(0, 20).map((track) => <button key={track.id} className={selectedTrack?.id === track.id ? 'selected' : ''} aria-pressed={selectedTrack?.id === track.id} onClick={() => selectTrack(track.id)}><i style={{ background: MOVEMENT_COLORS[movementColor.get(track.movement_key) || 0] }} /><div><strong>Track #{track.track_id}</strong><span>{track.current_state === 'lane_change' ? '换道' : track.current_state} · {track.avg_speed_kmh ?? '—'} km/h</span><small>{trackLineageLabel(track)}</small><small>YOLO {track.yolo_class_name || 'unknown'} #{track.yolo_class_id ?? '—'} → {BUSINESS_CLASS_LABELS[track.vehicle_class] || track.vehicle_class || 'unknown'}</small></div></button>)}</div>}
         </aside>
       </div>
       <div className='trajectory-evidence-grid'>
-        <Panel title={selectedTrack ? `Track #${selectedTrack.track_id} 识别与运行证据` : '轨迹证据'} subtitle={selectedTrack?.movement_label}>{selectedTrack ? <><InfoRow label='当前状态' value={selectedTrack.current_state} /><InfoRow label='业务车型 / 方向' value={`${BUSINESS_CLASS_LABELS[selectedTrack.vehicle_class] || selectedTrack.vehicle_class || 'unknown'} / ${selectedTrack.turn_behavior || '未分类'}`} /><InfoRow label='原始分类' value={`YOLO ${selectedTrack.yolo_class_name || 'unknown'} (#${selectedTrack.yolo_class_id ?? '—'})`} /><InfoRow label='模型 / 映射' value={`${selectedTrack.yolo_model_id || '—'} / ${selectedTrack.class_mapping_version || '—'}`} /><InfoRow label='瞬时 / EMA 速度' value={`${selectedTrack.instant_speed_kmh ?? '—'} / ${selectedTrack.ema_speed_kmh ?? '—'} km/h`} /><InfoRow label='平均 / 最高速度' value={`${selectedTrack.avg_speed_kmh ?? '—'} / ${selectedTrack.max_speed_kmh ?? '—'} km/h`} /><InfoRow label='采样质量' value={`${selectedTrack.speed_quality || '—'} / ${selectedTrack.sampling_quality?.status || selectedTrack.quality_status || '—'}`} /><InfoRow label='原始 / 保留点数' value={`${selectedTrack.source_point_count ?? '—'} / ${selectedTrack.retained_point_count ?? selectedTrack.points?.length ?? '—'}`} /><InfoRow label='任务 / 数据源' value={`${selectedTrack.mission_id || '—'} / ${selectedTrack.source_profile_id || '—'}`} /><InfoRow label='路网 / 质量' value={`${selectedTrack.road_data_version || '—'} / ${selectedTrack.quality_status || '—'}`} badge={selectedTrack.quality_status === 'verified' ? 'good' : 'degraded'} /><details><summary>Runtime segments（{selectedTrack.source_runtime_track_ids?.length || 0}）</summary><span>{(selectedTrack.source_runtime_track_ids || []).join(' · ') || '无内部引用'}</span></details></> : <span className='muted'>当前时间片没有轨迹。</span>}</Panel>
+        <Panel title={selectedTrack ? `Track #${selectedTrack.track_id} 识别与运行证据` : '轨迹证据'} subtitle={selectedTrack?.movement_label}>{selectedTrack ? <><InfoRow label='当前状态' value={selectedTrack.current_state === 'lane_change' ? '换道' : selectedTrack.current_state} />{(selectedTrack.maneuvers || []).some((item) => item.kind === 'lane_change') ? selectedTrack.maneuvers.filter((item) => item.kind === 'lane_change').map((item, i) => <LaneChangeOutput key={item.id || i} event={item} />) : <LaneChangeOutput event={{}} />}<InfoRow label='业务车型 / 方向' value={`${BUSINESS_CLASS_LABELS[selectedTrack.vehicle_class] || selectedTrack.vehicle_class || 'unknown'} / ${selectedTrack.turn_behavior || '未分类'}`} /><InfoRow label='原始分类' value={`YOLO ${selectedTrack.yolo_class_name || 'unknown'} (#${selectedTrack.yolo_class_id ?? '—'})`} /><InfoRow label='模型 / 映射' value={`${selectedTrack.yolo_model_id || '—'} / ${selectedTrack.class_mapping_version || '—'}`} /><InfoRow label='瞬时 / EMA 速度' value={`${selectedTrack.instant_speed_kmh ?? '—'} / ${selectedTrack.ema_speed_kmh ?? '—'} km/h`} /><InfoRow label='平均 / 最高速度' value={`${selectedTrack.avg_speed_kmh ?? '—'} / ${selectedTrack.max_speed_kmh ?? '—'} km/h`} /><InfoRow label='采样质量' value={`${selectedTrack.speed_quality || '—'} / ${selectedTrack.sampling_quality?.status || selectedTrack.quality_status || '—'}`} /><InfoRow label='原始 / 保留点数' value={`${selectedTrack.source_point_count ?? '—'} / ${selectedTrack.retained_point_count ?? selectedTrack.points?.length ?? '—'}`} /><InfoRow label='任务 / 数据源' value={`${selectedTrack.mission_id || '—'} / ${selectedTrack.source_profile_id || '—'}`} /><InfoRow label='路网 / 质量' value={`${selectedTrack.road_data_version || '—'} / ${selectedTrack.quality_status || '—'}`} badge={selectedTrack.quality_status === 'verified' ? 'good' : 'degraded'} /><details><summary>Runtime segments（{selectedTrack.source_runtime_track_ids?.length || 0}）</summary><span>{(selectedTrack.source_runtime_track_ids || []).join(' · ') || '无内部引用'}</span></details></> : <span className='muted'>当前时间片没有轨迹。</span>}</Panel>
         <Panel title='当前时间片关联冲突' subtitle='只展示同一任务或管道血缘可归因事件'>{conflicts.length === 0 ? <span className='muted'>当前时间片无可归因冲突</span> : conflicts.map((item) => <button className='compact-event' key={item.id} onClick={() => navigate(`/events?event_id=${item.id}`)}><StatusBadge value={item.severity || 'warning'} /><div><strong>{item.conflict_scene || '冲突候选'}</strong><span>TTC {item.ttc_sec ?? '—'}s · {analysisTime(item.occurred_at)}</span></div></button>)}</Panel>
       </div>
       <div className='trajectory-quality-notices'>
         {selectedMission?.accuracy && Object.values(selectedMission.accuracy).some((value) => value === 'not_evaluated') && <QualityNotice tone='info' title='正式精度尚未评估'>IDF1、HOTA、ID switch、位置 RMSE、速度 MAE 与 ReID 准确率均保持 not_evaluated。</QualityNotice>}
         {!loading && !error && quality.total_tracks === 0 && <QualityNotice tone='info' title='当前范围无完成轨迹'>请扩大时间窗口或清除车型、任务与数据源筛选。 <button className='secondary-button' onClick={() => { setPeriod('all'); setMissionId('all'); setSourceProfileId('all'); setVehicleClass('all'); setYoloClassId('all'); setTurnBehavior('all') }}>清除并查看全部</button></QualityNotice>}
-        {quality.truncated && <QualityNotice tone='warning' title='当前时间片已限量'>仅展示 {quality.returned_tracks || 0} 条可回放轨迹；请选择流向或原始类别缩小范围。 <button className='secondary-button' onClick={() => setAnalysisTab('track')}>查看当前片轨迹</button></QualityNotice>}
+        {quality.truncated && <QualityNotice tone='warning' title='当前时间片已限量'>仅展示 {quality.returned_tracks || 0} 条可回放轨迹；请缩短时间窗口或使用顶部车型、原始类别筛选缩小范围。 <button className='secondary-button' onClick={() => setAnalysisTab('track')}>查看当前片轨迹</button></QualityNotice>}
         {(quality.spatial_coverage_ratio ?? 1) < 1 && <QualityNotice tone='warning' title='空间覆盖不足'>世界坐标覆盖 {Math.round(quality.spatial_coverage_ratio * 100)}%；其余轨迹仍可在像素平面回放。 <button className='secondary-button' onClick={() => setAnalysisTab('track')}>查看可回放轨迹</button></QualityNotice>}
         {(analysis.movement_ranking || []).some((item) => item.movement_source !== 'road_context') && <QualityNotice tone='info' title='部分流向使用降级证据'>“轨迹方位推断”与“仅按转向降级”均不是权威路网匹配。 <button className='secondary-button' onClick={() => setAnalysisTab('movement')}>查看来源标记</button></QualityNotice>}
         {(quality.unattributed_conflicts || 0) > 0 && <QualityNotice tone='warning' title='存在未归因冲突'>{quality.unattributed_conflicts} 条冲突因缺少同一任务或管道血缘，未计入流向排名。 <button className='secondary-button' onClick={() => navigate('/events')}>查看事件中心</button></QualityNotice>}
@@ -815,7 +872,7 @@ export function AlertsPage() {
       {selectedEvent.isConflict && <Panel title='TCC 判定依据' subtitle='正式路径交点与行为证据'><InfoRow label='预测类型' value={selectedEvent.prediction_type || 'path_intersection'} /><InfoRow label='冲突场景' value={selectedEvent.conflict_scene || '—'} /><InfoRow label='判定证据' value={conflictEvidenceText(selectedEvent.evidence)} /></Panel>}
       <div className='detail-two-col'><Panel title='事件与质量'><InfoRow label='业务时间' value={selectedEvent.occurredAt} /><InfoRow label='路口' value={projectIntersections.find((item) => item.id === selectedEvent.intersectionId)?.name || selectedEvent.intersectionId || '未匹配'} /><InfoRow label='任务 / Pipeline' value={`${selectedEvent.mission_id || '—'} / ${selectedEvent.pipeline_id || '—'}`} /><InfoRow label='数据源' value={selectedEvent.source_profile_id || '—'} />{selectedEvent.isConflict && <><InfoRow label='机动车轨迹' value={selectedEvent.motor_id || '—'} /><InfoRow label='非机动车轨迹' value={selectedEvent.non_motor_id || '—'} /></>}<InfoRow label='路网版本' value={selectedEvent.road_data_version || '—'} /><InfoRow label='质量' value={selectedEvent.quality} badge={selectedEvent.quality === 'verified' ? 'good' : 'degraded'} /></Panel><Panel title='投递与复核'><InfoRow label='投递状态' value={selectedEvent.delivery} badge={selectedEvent.delivery === 'blocked' ? 'blocked' : 'degraded'} /><InfoRow label='事实来源' value={selectedEvent.fact_table || (selectedEvent.isConflict ? 'uav_conflict_events' : 'uav_ai_events')} /><InfoRow label='复核 revision' value={selectedEvent.review_revision || '—'} /><InfoRow label='技术复核' value={selectedEvent.review_supported === false ? '只读' : selectedEvent.review} badge={selectedEvent.review} /></Panel></div>
       {selectedEvent.related_tracks?.length > 0 && <Panel title='关联轨迹' subtitle={`同任务/事件窗口 ${selectedEvent.related_tracks.length} 条`}><div className='related-track-list'>{selectedEvent.related_tracks.slice(0, 8).map((track) => <button key={track.id} className='compact-event' onClick={() => navigate(`/gis?intersection_id=${selectedEvent.intersectionId}&mission_id=${track.mission_id || ''}&track_id=${track.id}`)}><StatusBadge value={track.quality_status || 'unverified'} /><div><strong>Track #{track.track_id}</strong><span>{track.vehicle_class || 'unknown'} · {track.turn_behavior || '未分类'} · {track.duration_sec ?? '—'}s</span></div></button>)}</div></Panel>}
-      <Panel title='事实状态时间线'><div className='state-timeline'>{[`事实入库 ${selectedEvent.occurredAt}`, selectedEvent.delivery === 'not_queued' ? '主平台投递未启用' : `投递：${selectedEvent.delivery}`, selectedEvent.review_supported === false ? 'Replay V2 冲突事实只读' : selectedEvent.review === 'pending' ? '等待技术复核' : `技术复核：${selectedEvent.review}`].map((item, index) => <div key={item} className={index === 2 ? 'current' : ''}><i /><span>{item}</span></div>)}</div></Panel>
+      <Panel title='事实状态时间线'><div className='state-timeline'>{[`发生时间 ${selectedEvent.occurredAt}`, selectedEvent.delivery === 'not_queued' ? '主平台投递未启用' : `投递：${selectedEvent.delivery}`, selectedEvent.review_supported === false ? (selectedEvent.historical_result ? '历史检测结果只读' : 'Replay V2 冲突事实只读') : selectedEvent.review === 'pending' ? '等待技术复核' : `技术复核：${selectedEvent.review}`].map((item, index) => <div key={item} className={index === 2 ? 'current' : ''}><i /><span>{item}</span></div>)}</div></Panel>
       <QualityNotice tone='warning' title='责任边界'>“确认/驳回”仅表示 AI 识别结果技术或业务复核，不生成派警、处罚或案件办结状态。</QualityNotice>
     </DetailDrawer>}
     {selectedSnapshot && <DetailDrawer wide title='事件与交通流事后分析' subtitle={`${selectedSnapshot.mission_label} · ${selectedSnapshot.id}`} onClose={() => openSnapshot(null)} footer={<span className='muted'>本机演示存档 · 不写入 road9 事实表</span>}>

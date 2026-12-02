@@ -1,5 +1,6 @@
 window.__RUNTIME_CONFIG__ = {
   roadFeaturesEnabled: '${ROAD_FEATURES_ENABLED}' !== 'false',
+  monitoringStrategyEnabled: '${MONITORING_STRATEGY_ENABLED}' === 'true',
   amapKey: '${AMAP_JS_API_KEY}',
   amapSecurityJsCode: '${AMAP_SECURITY_JS_CODE}',
   mapDisabled: '${MAP_DISABLED}' === 'true',

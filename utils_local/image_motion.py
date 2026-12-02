@@ -140,6 +140,14 @@ class ImageMotionEstimator:
         self._previous_boxes = boxes
         self._previous_timestamp = timestamp
 
+    def prime(self, observation: ImageMotionObservation):
+        """Keep the adjacent visual reference without estimating any motion."""
+        if observation.frame_bgr is None:
+            self._previous_gray = None
+            return
+        gray, scale = self._gray(observation.frame_bgr, self._max_width)
+        self._remember(gray, scale, observation.detected_xyxy, float(observation.timestamp_sec))
+
     def observe(self, observation: ImageMotionObservation) -> ImageMotionSnapshot:
         timestamp = float(observation.timestamp_sec)
         frame = observation.frame_bgr

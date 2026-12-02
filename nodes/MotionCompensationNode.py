@@ -120,7 +120,7 @@ class MotionCompensationNode:
 
         # 悬停检测
         hovering = is_hovering(telemetry, self.hover_threshold_ms)
-        if hovering:
+        if hovering or (getattr(frame_element, "motion_policy", None) or {}).get("compensation_disabled"):
             drone_vel = np.zeros(2, dtype=np.float64)
 
         # 云台偏航增量（归一化到[-180, 180]避免±180°跳变）

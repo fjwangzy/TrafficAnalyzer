@@ -1,8 +1,10 @@
-import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
+import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react'
+import { createPortal } from 'react-dom'
 import { useMutation, useQuery } from '@tanstack/react-query'
 import { useLocation, useNavigate } from 'react-router-dom'
 import { ConsoleFrame } from './components/AppShell'
 import { apiErrorMessage, platformApi } from './lib/api'
+import { useRecordingConfirmation } from './components/RecordingConfirmation'
 import { alertChannels, intersectionChannels, telemetryChannels } from './lib/realtime'
 import { detectorVideoStreamSrc } from './lib/videoStream'
 import { useWebSocket } from './hooks/useWebSocket'
@@ -10,6 +12,7 @@ import { MonitoringBevMap } from './components/MonitoringBevMap'
 import { useAuth } from './auth/AuthContext'
 import { useAppState } from './state/AppState'
 import { demoMonitoring, demoSituation } from './config/demoData'
+import { monitoringStrategyEnabled } from './config/features'
 import { buildDemoAnalysisSnapshot, upsertDemoSnapshot } from './lib/demoSnapshots'
 import {
   buildMonitoringRiskSummary,
@@ -462,6 +465,40 @@ const monitoringEvidenceLabels = {
   conflict_keyframe: '关键帧',
 }
 
+function EventEvidencePopover({ anchorRef, eventId, children }) {
+  const ref = useRef(null)
+  useLayoutEffect(() => {
+    const row = anchorRef.current
+    const popover = ref.current
+    if (!row || !popover) return
+    popover.showPopover?.()
+    const list = row.closest('.event-list')
+    const place = () => {
+      const card = row.getBoundingClientRect()
+      const bounds = list.getBoundingClientRect()
+      const visible = card.bottom > bounds.top && card.top < bounds.bottom
+      popover.style.visibility = card.height > 0 && !visible ? 'hidden' : 'visible'
+      popover.style.right = Math.max(8, window.innerWidth - card.left) + 'px'
+      popover.style.width = Math.min(368, Math.max(0, card.left - 8)) + 'px'
+      popover.style.top = Math.max(8, Math.min(Math.max(card.top, bounds.top), window.innerHeight - popover.offsetHeight - 8)) + 'px'
+    }
+    place()
+    const observer = new ResizeObserver(place)
+    for (const element of [row, list, popover]) observer.observe(element)
+    window.addEventListener('resize', place)
+    window.addEventListener('scroll', place, true)
+    return () => {
+      observer.disconnect()
+      window.removeEventListener('resize', place)
+      window.removeEventListener('scroll', place, true)
+      popover.hidePopover?.()
+    }
+  }, [anchorRef, eventId])
+  const nativePopover = typeof HTMLElement.prototype.showPopover === 'function'
+  const content = <div className='event-evidence-popover' popover={nativePopover ? 'manual' : undefined} ref={ref}>{children}</div>
+  return nativePopover ? content : createPortal(content, document.body)
+}
+
 export function MonitoringEvidenceThumb({ reference }) {
   const [url, setUrl] = useState('')
   const [expanded, setExpanded] = useState(false)
@@ -540,7 +577,13 @@ export function App() {
   const primaryView = requestedView === 'bev' || requestedView === 'raw' ? requestedView : 'detector'
   const [mapMode, setMapMode] = useState('trajectory')
   const [eventFilter, setEventFilter] = useState('all')
+  const strategyEnabled = monitoringStrategyEnabled()
+  const [selectedWorkspaceTab, setSelectedWorkspaceTab] = useState('strategy')
+  const rightWorkspaceTab = strategyEnabled ? selectedWorkspaceTab : 'events'
+  const [selectedScenarioId, setSelectedScenarioId] = useState('overflow')
   const [selectedEvent, setSelectedEvent] = useState(null)
+  const selectedEventCard = useRef(null)
+  const [dismissedEvidenceId, setDismissedEvidenceId] = useState(null)
   const [droneOpen, setDroneOpen] = useState(false)
   const [layerOpen, setLayerOpen] = useState(false)
   const [leftPanelOpen, setLeftPanelOpen] = useState(true)
@@ -568,6 +611,7 @@ export function App() {
   const [eventReviewError, setEventReviewError] = useState('')
   const [eventSurveyError, setEventSurveyError] = useState('')
   const telemetryFingerprint = useRef('')
+  const rightWorkspaceTabChosen = useRef(false)
   const liveRef = useRef(true)
   const videoRef = useRef(null)
   const pausedBuffer = useRef({ trendRows: null, telemetry: null, conflicts: null, realtime: [] })
@@ -648,17 +692,20 @@ export function App() {
   useEffect(() => {
     setRealtimeStats(null); setActiveTrajectories([]); setCompletedTrajectories([]); setRealtimeConflicts([]); setLastStatsAt(0); setLastStatsProducedAt(0); pausedBuffer.current = { ...pausedBuffer.current, realtime: [] }
   }, [pipeline?.pipeline_id])
+  const recordingConfirmation = useRecordingConfirmation()
   const quickStartMutation = useMutation({
     mutationFn: async ({ source, intersection }) => {
-      const mission = await platformApi.createMission({
+      const body = {
         name: `快速演示 · ${source.intersectionName || intersection}`,
         drone_id: source.drone_id,
         source_profile_id: source.profile_id,
         inter_id: intersection,
         frame_stride: quickStartFrameStride,
         scheduled_end_at: new Date(Date.now() + 3_600_000).toISOString(),
-      })
-      if (mission?.status !== 'running') {
+      }
+      const mission = await recordingConfirmation.run((token) => platformApi.createMission(token ? { ...body, confirmation_token: token } : body))
+      if (mission === null) return null
+      if (!['starting', 'running'].includes(mission?.status)) {
         throw new Error(mission?.error_message || mission?.reason_code || '演示检测启动失败')
       }
       return mission
@@ -776,6 +823,16 @@ export function App() {
   const riskSummary = useMemo(() => buildMonitoringRiskSummary(events), [events])
   const displayedEvents = events.length ? events : fixedDemoSource ? demoMonitoring.events : []
   useEffect(() => {
+    if (strategyEnabled && !rightWorkspaceTabChosen.current && displayedEvents.length) {
+      rightWorkspaceTabChosen.current = true
+      setSelectedWorkspaceTab('events')
+    }
+  }, [strategyEnabled, displayedEvents.length])
+  const selectRightWorkspaceTab = (tab) => {
+    rightWorkspaceTabChosen.current = true
+    setSelectedWorkspaceTab(tab)
+  }
+  useEffect(() => {
     if (displayedEvents.length && !displayedEvents.some((event) => event.id === selectedEvent?.id)) {
       setSelectedEvent(displayedEvents[0])
     }
@@ -820,6 +877,7 @@ export function App() {
     onError: (error) => setEventSurveyError(apiErrorMessage(error, '建立证据复核任务失败')),
   })
   const selectMonitoringEvent = (event) => {
+    setDismissedEvidenceId(null)
     setSelectedEvent(event)
     setEventReviewError('')
     setEventSurveyError('')
@@ -892,7 +950,7 @@ export function App() {
     selectedEvent?.raw?.motor_id,
     selectedEvent?.raw?.non_motor_id,
   ].filter((value) => value != null).map(String)), [selectedEvent])
-  const eventFocusActive = focusedTrackIds.size > 0
+  const eventFocusActive = rightWorkspaceTab === 'events' && focusedTrackIds.size > 0
   const focusTrajectory = (item) => {
     const trackId = item?.track_id ?? item?.association_id ?? item?.id
     const selected = eventFocusActive && focusedTrackIds.has(String(trackId))
@@ -933,6 +991,16 @@ export function App() {
     pipelineProcessingMs,
     sourceDropCount,
   })
+  const scenarioAssessments = strategyEnabled ? buildMonitoringScenarioAssessments({
+    scenarios: MONITORING_SCENARIOS,
+    sourceHealth,
+    longestQueue,
+    maxSaturation,
+    queueMetricMode,
+    episodes: events,
+    usingDemoMetrics,
+  }) : []
+  const selectedScenario = scenarioAssessments.find((scenario) => scenario.id === selectedScenarioId) || scenarioAssessments[0]
   const statsStale = usingDemoMetrics || replaySnapshot ? false : ['stale', 'interrupted', 'stopped'].includes(sourceHealth.id)
   const realtimeTrajectoryCount = fixedDemoSource ? 42 : (statsStale || !streamActive ? null : (asNumber(metricStats?.active_tracks) ?? activeTrajectories.length))
   const telemetryStale = usingDemoMetrics ? false : (!lastTelemetryAt || now - lastTelemetryAt > 30_000)
@@ -1008,6 +1076,7 @@ export function App() {
   }, [streamActive, videoStreamAvailable, videoError, mjpegSrc, primaryView])
   return <ConsoleFrame pageTitle='实时监测' immersive>
     <h1 className='sr-only'>实时监测</h1>
+    {recordingConfirmation.dialog}
     {mainIsVideo && streamActive && videoStreamAvailable && !videoError ? <img ref={videoRef} className={`map-image ${primaryView}`} src={mjpegSrc} alt={primaryView === 'raw' ? '原始视频流' : '检测器输出视频流'} onLoad={() => { setVideoError(false); setVideoRetry(0) }} onError={() => setVideoError(true)} /> : primaryView === 'bev' ? <MonitoringBevMap centerLat={mapCenterLat} centerLon={mapCenterLon} trajectories={worldTrajectories} pixelTrajectories={displayPixelTrajectories} activeCount={activeTrajectories.length} emptyMessage={bevEmptyMessage} label={worldTrajectories.length || !drawablePixelTrajectoryCount ? 'BEV 地图轨迹主视图' : '像素坐标实时轨迹主视图'} /> : <div className='map-image feed-unavailable'><strong>{streamActive ? (!videoStreamAvailable ? '检测器未登记视频地址' : videoRetry >= 5 ? '视频流连接失败' : `视频流重连中 · ${videoRetry + 1}/5`) : '当前没有实时视频，固定演示指标已加载'}</strong><span>{streamActive ? (videoStreamAvailable ? (videoRetry >= 5 ? '检测器仍在运行，10 秒后继续自动重试视频流' : '每 3 秒重新连接检测流；持续失败后转为每 10 秒自动恢复') : '请重启 Pipeline 以登记浏览器可访问的 MJPEG 地址') : '可继续演示路口悬停、路段航拍、机非冲突与治理复盘'}</span>{!streamActive && selectedSource?.profile_id !== demoMonitoring.source.profile_id && <div className='quick-start-actions'><label className='quick-start-stride'>抽帧步长<input aria-label='抽帧步长' type='number' min='1' max='30' value={quickStartFrameStride} onChange={(event) => setQuickStartFrameStride(Math.min(30, Math.max(1, Number(event.target.value) || 1)))} /><small>每 N 帧处理 1 帧</small></label><button className='quick-start-button' type='button' title={quickStartUnavailableReason || '启动当前视频源的一小时演示检测'} disabled={Boolean(quickStartUnavailableReason) || quickStartMutation.isPending} onClick={() => quickStartMutation.mutate({ source: selectedSource, intersection: selectedId })}><Play size={15} weight='fill' />{quickStartMutation.isPending ? '正在启动…' : '启动演示检测'}</button>{quickStartMutation.error && <span className='quick-start-error' role='alert'>{apiErrorMessage(quickStartMutation.error, '演示检测启动失败')}</span>}</div>}</div>}
     <div className='map-vignette' />
 
@@ -1114,13 +1183,62 @@ export function App() {
       <button className='side-panel-edge' aria-label={rightPanelOpen || rightPanelPinned ? '收缩BEV与实时事件面板' : '展开BEV与实时事件面板'} onClick={() => { setRightPanelPinned(false); setRightPanelOpen((value) => !value) }}>{rightPanelOpen || rightPanelPinned ? <CaretRight size={17} /> : <CaretLeft size={17} />}</button>
       {(rightPanelOpen || rightPanelPinned) && <button className='side-panel-pin' aria-label={rightPanelPinned ? '取消锁定BEV与实时事件面板' : '锁定BEV与实时事件面板'} aria-pressed={rightPanelPinned} onClick={() => { setRightPanelPinned((value) => !value); setRightPanelOpen(true) }}>{rightPanelPinned ? <PushPinSlash size={16} /> : <PushPin size={16} />}</button>}
       <article className='camera-card'><div className='camera-head'><span>{primaryView === 'bev' ? <VideoCamera size={16} weight='fill' /> : <Crosshair size={16} weight='fill' />}{primaryView === 'bev' ? '检测器输出' : eventFocusActive ? '事件参与轨迹聚焦' : 'BEV 轨迹投放'}</span><small><i />{primaryView === 'bev' ? `${displayNumber(fps, fps > 0 && fps < 0.1 ? 3 : 1)} FPS` : `${worldTrajectories.length || drawablePixelTrajectoryCount} TRACKS`}</small></div>{primaryView === 'bev' ? <div className='detector-preview'>{streamActive && videoStreamAvailable && !videoError ? <img ref={videoRef} src={mjpegSrc} alt='检测器输出视频流预览' onLoad={() => { setVideoError(false); setVideoRetry(0) }} onError={() => setVideoError(true)} /> : <div className='monitor-empty'>{streamActive && !videoStreamAvailable ? '检测器未登记视频地址' : '检测流不可用'}</div>}</div> : <div className='bev-preview'><MonitoringBevMap compact centerLat={mapCenterLat} centerLon={mapCenterLon} trajectories={worldTrajectories} pixelTrajectories={displayPixelTrajectories} activeCount={streamActive ? activeTrajectories.length : 0} emptyMessage={bevEmptyMessage} label={worldTrajectories.length || !drawablePixelTrajectoryCount ? 'BEV 地图轨迹投放图' : '像素坐标实时轨迹投放图'} /><span className='bev-origin'><Crosshair size={13} weight='bold' /> {worldTrajectories.length ? 'ENU 0,0' : drawablePixelTrajectoryCount ? 'PIXEL' : '—'}</span></div>}<div className='camera-foot'><span>{primaryView === 'bev' ? (streamActive && videoStreamAvailable ? '检测器输出' : '检测器离线') : streamActive ? eventFocusActive ? `聚焦轨迹 ${[...focusedTrackIds].join(' / ')}` : worldTrajectories.length ? `空间轨迹 ${worldTrajectories.length} · GCJ-02 投放` : bevEmptyMessage : '等待实时 Pipeline 轨迹'}</span><button className='swap-view' onClick={() => selectView(primaryView === 'bev' ? 'detector' : 'bev')}><ArrowsClockwise size={14} weight='bold' />切为主视图</button></div></article>
-      <div className='events-workspace' role='region' aria-label='近期事件'>
+      {strategyEnabled && <>
+      <div className='right-workspace-tabs' role='tablist' aria-label='右侧分析工作区' onKeyDown={(event) => {
+        if (!['ArrowLeft', 'ArrowRight', 'Home', 'End'].includes(event.key)) return
+        event.preventDefault()
+        const nextTab = { Home: 'strategy', End: 'events' }[event.key] || (rightWorkspaceTab === 'strategy' ? 'events' : 'strategy')
+        selectRightWorkspaceTab(nextTab)
+        event.currentTarget.querySelector(`#monitoring-tab-${nextTab}`).focus()
+      }}>
+        <button type='button' role='tab' id='monitoring-tab-strategy' aria-controls='monitoring-panel-strategy' aria-selected={rightWorkspaceTab === 'strategy'} tabIndex={rightWorkspaceTab === 'strategy' ? 0 : -1} onClick={() => selectRightWorkspaceTab('strategy')}>场景策略</button>
+        <button type='button' role='tab' id='monitoring-tab-events' aria-controls='monitoring-panel-events' aria-selected={rightWorkspaceTab === 'events'} tabIndex={rightWorkspaceTab === 'events' ? 0 : -1} onClick={() => selectRightWorkspaceTab('events')}>近期事件 <span aria-hidden='true'>{displayedEvents.length}</span></button>
+      </div>
+      <section id='monitoring-panel-strategy' className='scenario-strategy-panel' role='tabpanel' aria-labelledby='monitoring-tab-strategy' hidden={rightWorkspaceTab !== 'strategy'} tabIndex={0}>
+        <header><div><strong>场景研判</strong><small>按证据完备度排序</small></div></header>
+        <div className='scenario-selector' role='group' aria-label='重点业务场景'>
+          {scenarioAssessments.map((scenario) => <button type='button' key={scenario.id} aria-label={scenario.label} aria-pressed={selectedScenario.id === scenario.id} onClick={() => setSelectedScenarioId(scenario.id)}>
+            <span>{scenario.label}</span>
+            {scenario.status !== 'testing' && <small>{scenario.statusLabel}</small>}
+          </button>)}
+        </div>
+        <div className='scenario-brief'>
+          <div><span>{selectedScenario.domain}</span><strong>{selectedScenario.objective}</strong></div>
+          <p><b>适用：</b>{selectedScenario.useCase}</p>
+        </div>
+        <section className='scenario-current'>
+          <header><strong>当前研判</strong><span>{selectedScenario.status === 'testing' ? '不形成在线建议' : selectedScenario.statusLabel}</span></header>
+          <ul>{selectedScenario.evidence.map((item) => <li key={item}>{item}</li>)}</ul>
+        </section>
+        <div className='scenario-detail'>
+          <section className='scenario-block'>
+            <header><strong>触发判据</strong><small>需同时校核，不以单指标下发</small></header>
+            <ul className='scenario-rules'>{selectedScenario.triggerRules.map((rule) => <li key={rule.metric}><span>{rule.metric}</span><div><strong>{rule.rule}</strong><small>数据：{rule.source}</small></div></li>)}</ul>
+          </section>
+          <section className='scenario-block'>
+            <header><strong>处置链</strong><small>建议顺序</small></header>
+            <ol>{selectedScenario.actions.map((item) => <li key={item}>{item}</li>)}</ol>
+          </section>
+          <section className='scenario-block'>
+            <header><strong>控制边界</strong><small>任一不满足即转人工</small></header>
+            <ul>{selectedScenario.guardrails.map((item) => <li key={item}>{item}</li>)}</ul>
+          </section>
+          <section className='scenario-block scenario-review'>
+            <header><strong>退出与复盘</strong></header>
+            <p>{selectedScenario.exitRule}</p>
+            <div>{selectedScenario.reviewMetrics.map((item) => <span key={item}>{item}</span>)}</div>
+          </section>
+        </div>
+        <footer><div><small>能力边界</small><strong>仅生成建议</strong></div><div><small>审批与执行</small><span>交警 / 信控平台确认</span></div></footer>
+      </section>
+      </>}
+      <div id='monitoring-panel-events' className='events-workspace' role={strategyEnabled ? 'tabpanel' : 'region'} aria-labelledby={strategyEnabled ? 'monitoring-tab-events' : undefined} aria-label={strategyEnabled ? undefined : '近期事件'} hidden={rightWorkspaceTab !== 'events'}>
         <div className='events-head'><div><strong>风险事件</strong><span>{displayedEvents.length}</span></div><button aria-label='全部事件' onClick={() => navigate(monitoringEventCenterUrl({ intersectionId: selectedId, sourceProfileId: selectedSource?.profile_id, event: eventCenterEvent }))}><ListBullets size={16} />事件台账</button></div>
         {!usingDemoMetrics && <div className='risk-summary' aria-label='风险事件统计'><span><small>触发</small><b>{riskSummary.triggers}</b></span><span><small>事件</small><b>{riskSummary.episodes}</b></span><span><small>已复核</small><b>{riskSummary.reviewed}</b></span><span className={riskSummary.pending ? 'pending' : ''}><small>待复核</small><b>{riskSummary.pending}</b></span></div>}
         <div className='event-filters'>{[['all','全部'],['critical','高风险'],['warning','关注']].map(([id,label]) => <button key={id} className={eventFilter === id ? 'active' : ''} onClick={() => setEventFilter(id)}>{label}</button>)}</div>
-        <div className='event-list'>{filteredEvents.length ? filteredEvents.map((event) => <button key={event.id} className={`event-card ${event.level} ${selectedEvent?.id === event.id ? 'selected' : ''}`} onClick={() => selectMonitoringEvent(event)}><span className='event-icon'><EventIcon type={event.type} /></span><span className='event-copy'><strong>{event.title}</strong><small>{event.detail}</small><span>{event.metric}</span></span><span className={`event-review-status ${event.reviewStatus || 'pending'}`}>{event.reviewLabel || (event.reviewStatus === 'confirmed' ? '已确认' : event.reviewStatus === 'rejected' ? '已驳回' : '待复核')}</span><time>{event.time}</time></button>) : <div className='monitor-empty'>当前视频源暂无近期事件</div>}</div>
-        {selectedPersistentEvent && <section className='monitoring-event-detail' aria-label='事件证据与复核'>
-          <header><div><strong>证据与复核</strong><small>轨迹 {selectedPersistentEvent.motorId ?? '—'} / {selectedPersistentEvent.nonMotorId ?? '—'}</small></div><span className={selectedReviewStatus}>{selectedReviewStatus === 'confirmed' ? '已确认' : selectedReviewStatus === 'rejected' ? '已驳回' : '待复核'}</span></header>
+        <div className='event-list'>{filteredEvents.length ? filteredEvents.map((event) => <button key={event.id} ref={selectedEvent?.id === event.id ? selectedEventCard : undefined} aria-pressed={selectedEvent?.id === event.id} className={`event-card ${event.level} ${selectedEvent?.id === event.id ? 'selected' : ''}`} onClick={() => selectMonitoringEvent(event)}><span className='event-icon'><EventIcon type={event.type} /></span><span className='event-copy'><strong>{event.title}</strong><small>{event.detail}</small><span>{event.metric}</span></span><span className={`event-review-status ${event.reviewStatus || 'pending'}`}>{event.reviewLabel || (event.reviewStatus === 'confirmed' ? '已确认' : event.reviewStatus === 'rejected' ? '已驳回' : '待复核')}</span><time>{event.time}</time></button>) : <div className='monitor-empty'>当前视频源暂无近期事件</div>}</div>
+        {rightWorkspaceTab === 'events' && (rightPanelOpen || rightPanelPinned) && selectedPersistentEvent && dismissedEvidenceId !== selectedPersistentEvent.id && filteredEvents.some((item) => item.id === selectedPersistentEvent.id) && <EventEvidencePopover anchorRef={selectedEventCard} eventId={selectedPersistentEvent.id}><section className='monitoring-event-detail' aria-label='事件证据与复核'>
+          <header><div><strong>证据与复核</strong><small>轨迹 {selectedPersistentEvent.motorId ?? '—'} / {selectedPersistentEvent.nonMotorId ?? '—'}</small></div><span className={selectedReviewStatus}>{selectedReviewStatus === 'confirmed' ? '已确认' : selectedReviewStatus === 'rejected' ? '已驳回' : '待复核'}</span><button type='button' className='evidence-popover-close' aria-label='关闭事件证据与复核' onClick={() => { setDismissedEvidenceId(selectedPersistentEvent.id); selectedEventCard.current?.focus({ preventScroll: true }) }}><X size={15} /></button></header>
           {selectedEvidenceRefs.length ? <div className='monitoring-evidence-grid'>{selectedEvidenceRefs.slice(0, 3).map((reference) => <MonitoringEvidenceThumb key={reference.id || reference.kind} reference={reference} />)}</div> : <div className='evidence-empty'>当前事件没有可复核画面证据，不据此形成控制建议</div>}
           {eventReviewError && <p className='event-review-error' role='alert'>{eventReviewError}</p>}
           {eventSurveyError && <p className='event-review-error' role='alert'>{eventSurveyError}</p>}
@@ -1132,7 +1250,7 @@ export function App() {
           </div>
           {!reviewAllowed && <small className='review-boundary'>{eventDetailQuery.isLoading ? '正在加载事件台账 revision…' : eventDetail?.review_supported === false ? '该历史事实只读' : platformRole !== 'admin' ? '仅管理员可执行技术复核' : '请在事件台账补齐可复核 revision'}</small>}
           {!eventSurveyAllowed && hasReusableEventFrame && <small className='review-boundary'>实时无人机事件的治理工单需由外部警务 / 信控平台承接；本地证据复核任务仅用于开发验证</small>}
-        </section>}
+        </section></EventEvidencePopover>}
         <div className='monitoring-event-actions'><button className={savedSnapshotId ? 'saved' : ''} disabled={snapshotPreparing} onClick={saveDemoSnapshot}>{snapshotPreparing ? '正在准备快照…' : savedSnapshotId ? '重新保存当前快照' : '保存事件与流量快照'}</button><button onClick={() => navigate('/events')}>事件治理台账</button>{savedSnapshotId && <button className='snapshot-link' onClick={() => navigate(`/events?snapshot_id=${encodeURIComponent(savedSnapshotId)}`)}>查看已保存快照</button>}</div>
       </div>
     </section>

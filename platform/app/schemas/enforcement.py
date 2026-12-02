@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import math
 from datetime import datetime
 from typing import Literal
 
@@ -63,6 +64,13 @@ class RuleCreate(BaseModel):
         forbidden = {"approved", "legal_threshold", "penalty", "violation"}
         if forbidden.intersection(value):
             raise ValueError("local candidate rules cannot declare approval, penalty, or violation")
+        if "alert_level" in value and value["alert_level"] not in {"info", "warning", "critical"}:
+            raise ValueError("unsupported alert_level")
+        for key in ("max_speed_kmh", "min_dwell_sec"):
+            if key in value:
+                number = value[key]
+                if isinstance(number, bool) or not isinstance(number, (int, float)) or not math.isfinite(number) or number <= 0:
+                    raise ValueError(f"{key} must be a finite positive number")
         return value
 
 
@@ -90,7 +98,45 @@ class EvidenceReference(BaseModel):
     metadata: dict = Field(default_factory=dict)
 
 
-class ClueIngest(BaseModel):
+class OutputPosition(BaseModel):
+    coordinate_system: Literal["GCJ02", "ENU", "pixel"]
+    coordinates: tuple[float, float]
+    source_timestamp_sec: float | None = Field(default=None, allow_inf_nan=False)
+    location_name: str | None = Field(default=None, max_length=200)
+
+    @field_validator("coordinates")
+    @classmethod
+    def finite_coordinates(cls, value):
+        if not all(math.isfinite(v) for v in value):
+            raise ValueError("coordinates must be finite")
+        return value
+
+
+class OutputTrajectoryPoint(BaseModel):
+    coordinates: tuple[float, float] | None
+    source_timestamp_sec: float | None = Field(default=None, allow_inf_nan=False)
+
+    @field_validator("coordinates")
+    @classmethod
+    def finite_coordinates(cls, value):
+        if value is not None and not all(math.isfinite(v) for v in value):
+            raise ValueError("coordinates must be finite")
+        return value
+
+
+class OutputTrajectory(BaseModel):
+    coordinate_system: Literal["GCJ02", "ENU", "pixel"]
+    points: list[OutputTrajectoryPoint] = Field(max_length=128)
+    truncated: bool = False
+
+
+class ClueOutputDetails(BaseModel):
+    position: OutputPosition | None = None
+    trajectory: OutputTrajectory | None = None
+    alert_level: Literal["info", "warning", "critical"] | None = None
+
+
+class ClueIngest(ClueOutputDetails):
     source_event_id: str = Field(min_length=1, max_length=80)
     idempotency_key: str = Field(min_length=1, max_length=128)
     occurred_at: datetime

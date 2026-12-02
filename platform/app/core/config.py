@@ -1,11 +1,16 @@
 """Traffic Platform Monolith — unified configuration."""
 
+import os
 import re
 import time
 from functools import lru_cache
+from pathlib import Path
 from typing import Literal
 
-from pydantic import Field, model_validator
+from urllib.parse import urlsplit
+
+from dotenv import dotenv_values
+from pydantic import Field, SecretStr, model_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
 from sqlalchemy.dialects import registry
 from sqlalchemy.engine import URL
@@ -27,6 +32,7 @@ class Settings(BaseSettings):
         env_file_encoding="utf-8",
         case_sensitive=False,
         extra="ignore",
+        hide_input_in_errors=True,
     )
 
     # ── Application ──
@@ -52,6 +58,16 @@ class Settings(BaseSettings):
     db_auto_migrate: bool = True
     db_timescale_required: bool = True
     road_features_enabled: bool = True
+    road_detection_enabled: bool = False
+    enforcement_detection_enabled: bool = False
+    lane_change_detection_enabled: bool = False
+
+    def detection_features(self) -> dict[str, bool]:
+        return {
+            "road": self.road_features_enabled and self.road_detection_enabled,
+            "enforcement": self.enforcement_detection_enabled,
+            "lane_change": self.lane_change_detection_enabled,
+        }
 
     # ── Legacy offline audit settings (not used by runtime readers) ──
     ycx_db_host: str = ""
@@ -180,6 +196,12 @@ class Settings(BaseSettings):
     survey_worker_poll_sec: float = 1.0
     survey_delivery_max_attempts: int = 5
 
+    rustfs_enabled: bool = False
+    rustfs_endpoint: str = ""
+    rustfs_bucket: str = ""
+    rustfs_access_key: SecretStr = SecretStr("")
+    rustfs_secret_key: SecretStr = SecretStr("")
+
     @property
     def survey_upload_max_bytes(self) -> int:
         return self.survey_max_upload_mb * 1024 * 1024
@@ -190,6 +212,18 @@ class Settings(BaseSettings):
 
     @model_validator(mode="after")
     def reject_insecure_deployment_defaults(self):
+        if self.rustfs_enabled:
+            endpoint = urlsplit(self.rustfs_endpoint)
+            if (
+                endpoint.scheme not in {"http", "https"} or not endpoint.hostname
+                or endpoint.username is not None or endpoint.password is not None
+                or endpoint.path not in {"", "/"} or endpoint.query or endpoint.fragment
+            ):
+                raise ValueError("RUSTFS_ENDPOINT must be an HTTP(S) S3 endpoint")
+            if not re.fullmatch(r"[a-z0-9][a-z0-9.-]{1,61}[a-z0-9]", self.rustfs_bucket):
+                raise ValueError("RUSTFS_BUCKET must name an existing S3 bucket")
+            if not (self.rustfs_access_key.get_secret_value() and self.rustfs_secret_key.get_secret_value()):
+                raise ValueError("RustFS requires an access key and secret key")
         for name in ("db_schema", "ycx_db_schema", "ycx_metrics_schema", "doris_database"):
             if not re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*", getattr(self, name)):
                 raise ValueError(f"{name.upper()} contains unsupported characters")
@@ -230,7 +264,18 @@ class Settings(BaseSettings):
 @lru_cache
 def get_settings() -> Settings:
     """Get cached settings instance."""
-    return Settings()
+    rustfs_env = os.environ.get("RUSTFS_ENV_FILE")
+    if not rustfs_env:
+        return Settings()
+    private_path = Path(rustfs_env)
+    if not private_path.is_file() or private_path.stat().st_mode & 0o077:
+        raise ValueError("RUSTFS_ENV_FILE must be a private file (mode 0600)")
+    values = dotenv_values(private_path, interpolate=False)
+    fields = ("enabled", "endpoint", "bucket", "access_key", "secret_key")
+    return Settings(**{
+        f"rustfs_{key}": values[f"RUSTFS_{key.upper()}"]
+        for key in fields if f"RUSTFS_{key.upper()}" in values
+    })
 
 
 settings = get_settings()

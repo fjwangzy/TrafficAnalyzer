@@ -156,15 +156,6 @@ def test_tracker_process_flushes_completed_tracks_before_terminal_outputs(monkey
             events.append(("flush", timestamp, reason, terminated_track_ids))
             return flushed_frame
 
-    class FakeGeoJson(PassthroughNode):
-        def process(self, frame_element):
-            events.append(
-                "geojson_eof"
-                if isinstance(frame_element, VideoEndBreakElement)
-                else "geojson_completed"
-            )
-            return frame_element
-
     class FakeKafka(PassthroughNode):
         def publish_completed_tracks(self, frame_element):
             assert frame_element is flushed_frame
@@ -204,7 +195,6 @@ def test_tracker_process_flushes_completed_tracks_before_terminal_outputs(monkey
         main_optimized, "PostTrackingWorldProjectionNode", FakeWorldProjection
     )
     monkeypatch.setattr(main_optimized, "TrackerInfoUpdateNode", FakeTrackerInfo)
-    monkeypatch.setattr(main_optimized, "GeoJsonExportNode", FakeGeoJson)
     monkeypatch.setattr(main_optimized, "KafkaProducerNode", FakeKafka)
     monkeypatch.setattr(main_optimized, "_setup_logging_in_subprocess", lambda: None)
     queue_out = RecordingQueue()
@@ -221,10 +211,8 @@ def test_tracker_process_flushes_completed_tracks_before_terminal_outputs(monkey
 
     assert events == [
         ("flush", 4.2, "natural_eof", [7]),
-        "geojson_completed",
         "kafka_completed",
         ("kafka_sealed", "natural_eof"),
-        "geojson_eof",
         "kafka_eof",
     ]
     assert queue_out.items == [sentinel]
@@ -255,7 +243,7 @@ def test_tracker_marks_replay_mission_incomplete_when_reader_dies_without_eof(mo
         "TrackerInfoUpdateNode", "SpeedEstimationNode", "DirectionFlowNode",
         "LaneDetectionNode", "TrajectoryNode", "RoadMapMatchingNode",
         "LaneAnalysisNode", "AutoLaneInferenceNode", "ConflictDetectionNode",
-        "CalcStatisticsNode", "GeoJsonExportNode",
+        "CalcStatisticsNode",
     ):
         monkeypatch.setattr(main_optimized, name, PassthroughNode)
     monkeypatch.setattr(main_optimized, "KafkaProducerNode", FakeKafka)
@@ -346,7 +334,6 @@ def test_tracker_process_associates_image_ids_before_world_projection(monkeypatc
         "AutoLaneInferenceNode": "auto_lane",
         "ConflictDetectionNode": "conflict",
         "CalcStatisticsNode": "statistics",
-        "GeoJsonExportNode": "geojson",
     }
     for class_name, label in order.items():
         monkeypatch.setattr(main_optimized, class_name, named_node(label))

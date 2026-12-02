@@ -193,7 +193,7 @@ export function buildMonitoringScenarioAssessments({
   const testing = usingDemoMetrics || ['development', 'fixed-demo'].includes(sourceHealth?.id)
   const assessments = scenarios.map((scenario, index) => {
     let status = testing ? 'testing' : liveGateBlocked ? 'blocked' : 'waiting'
-    let evidence = testing ? scenario.demoEvidence : [`实时来源：${sourceHealth?.label || '状态未知'}`]
+    let evidence
     const missing = []
     if (scenario.id === 'right-control') {
       evidence = [
@@ -215,7 +215,7 @@ export function buildMonitoringScenarioAssessments({
       missing.push('下游接收空间', '联控预案')
       if (!testing && !liveGateBlocked && (longestQueue != null || maxSaturation != null)) status = 'partial'
     } else {
-      evidence = testing ? scenario.demoEvidence : scenario.triggerRules.map((rule) => `${rule.metric}：待接 ${rule.source}`)
+      evidence = usingDemoMetrics ? scenario.demoEvidence : scenario.triggerRules.map((rule) => `${rule.metric}：待接 ${rule.source}`)
       missing.push(...scenario.triggerRules.map((rule) => rule.metric))
     }
     if (testing) status = 'testing'

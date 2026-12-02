@@ -27,7 +27,9 @@ def test_detects_one_trajectory_only_lane_change_without_lane_geometry():
     assert result.lane_change_events[0]["track_id"] == 7
     assert result.lane_change_events[0]["direction"] == "left"
     assert result.lane_change_events[0]["inference_basis"] == "trajectory_only_enu"
-    assert "from_lane" not in result.lane_change_events[0]
+    assert result.lane_change_events[0]["from_lane"] == "TL-ENU-0001"
+    assert result.lane_change_events[0]["to_lane"] == "TL-ENU-0002"
+    assert result.lane_change_events[0]["lane_source"] == "trajectory_inference"
     assert node.process(_frame(track)).lane_change_events == []
 
 
@@ -43,3 +45,18 @@ def test_does_not_call_a_normal_turn_a_lane_change():
     result = LaneChangeDetectionNode({"lane_change_detection": {"min_lateral_displacement_m": 2.0}}).process(_frame(track))
 
     assert result.lane_change_events == []
+
+
+def test_lane_change_is_rotation_and_travel_direction_invariant():
+    from utils_local.lane_change import detect_lane_change
+    import math
+    for angle in (0, math.pi / 2, math.pi, 3 * math.pi / 2):
+        for side in (-1, 1):
+            rows = []
+            for t in range(12):
+                x, y = float(t), side * min(4, max(0, t - 4))
+                rows.append((x * math.cos(angle) - y * math.sin(angle),
+                             x * math.sin(angle) + y * math.cos(angle), float(t)))
+            fact = detect_lane_change(rows, min_lateral_displacement=2)
+            assert fact is not None
+            assert fact['direction'] == ('left' if side > 0 else 'right')

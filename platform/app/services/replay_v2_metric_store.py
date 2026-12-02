@@ -14,6 +14,8 @@ from utils_local.trajectory_sampling import VERSION as SAMPLING_V2
 from utils_local.trajectory_sampling import validate_summary
 
 from app.core.config import settings
+from app.services.recording_results import is_superseded, recording_write_lock
+
 from app.models.replay_v2 import (
     ReplayV2ConflictEvent,
     ReplayV2Episode,
@@ -31,6 +33,7 @@ from app.models.replay_v2 import (
     ReplayV2TrafficMetricSample,
     ReplayV2TurnMetric5Min,
 )
+from app.services.event_keyframe_archive import register_event_snapshot
 from app.services.metric_store import (
     MessageEnvelope,
     MessageIdentityConflict,
@@ -139,6 +142,8 @@ class ReplayV2MetricStoreAdapter:
         dispatch_status = "pending"
         async with self._session_maker() as session:
             async with session.begin():
+                await recording_write_lock(session)
+                retired = await is_superseded(session, value["data"])
                 existing = await session.scalar(
                     select(ReplayV2MessageInbox).where(
                         ReplayV2MessageInbox.message_id == value["message_id"]
@@ -153,7 +158,7 @@ class ReplayV2MetricStoreAdapter:
                     references = list(existing.fact_refs or [])
                     dispatch_status = existing.status
                 else:
-                    references = await self._add_facts(session, envelope, value)
+                    references = [] if retired else await self._add_facts(session, envelope, value)
                     session.add(
                         ReplayV2MessageInbox(
                             id=_fact_id("inbox", value["message_id"]),
@@ -163,7 +168,7 @@ class ReplayV2MetricStoreAdapter:
                             topic=envelope.topic,
                             partition=envelope.partition,
                             offset=envelope.offset,
-                            status="pending",
+                            status="dispatched" if retired else "pending",
                             fact_refs=references,
                             audit_payload=(
                                 envelope.payload
@@ -182,7 +187,7 @@ class ReplayV2MetricStoreAdapter:
                     else:
                         receipt.status = 'pending'
         mission_id = str(value["data"].get("mission_id") or "")
-        if mission_id and value["msg_type"] in {
+        if not retired and mission_id and value["msg_type"] in {
             "uav_stats",
             "uav_track_complete",
             "uav_replay_mission",
@@ -196,8 +201,8 @@ class ReplayV2MetricStoreAdapter:
             value["message_id"],
             value["msg_type"],
             value,
-            tuple(references),
-            dispatch_status,
+            tuple(references) if not retired else (),
+            "dispatched" if retired else dispatch_status,
         )
 
     async def _add_facts(self, session, envelope: MessageEnvelope, value: dict) -> list[str]:
@@ -296,7 +301,11 @@ class ReplayV2MetricStoreAdapter:
             raise MetricContractError("replay Mission lineage is incomplete")
         duration_ms = round(float(data.get("duration_sec") or 0) * 1000)
         ended_at = value["occurred_at"]
-        started_at = ended_at - timedelta(milliseconds=duration_ms)
+        capture_started_at = data.get("mission_capture_started_at")
+        started_at = (
+            _parse_datetime(capture_started_at)
+            if capture_started_at else ended_at - timedelta(milliseconds=duration_ms)
+        )
         row = {
             "id": mission_id,
             "inter_id": inter_id,
@@ -312,7 +321,13 @@ class ReplayV2MetricStoreAdapter:
             "behavior_count": int(data.get("behavior_count") or 0),
             "source_point_count": int(data.get("source_point_count") or 0),
             "retained_point_count": int(data.get("retained_point_count") or 0),
-            "algorithm_versions": data.get("algorithm_versions") or {},
+            "algorithm_versions": {
+                **(data.get("algorithm_versions") or {}),
+                **({"source_time_semantics": value["source_time_semantics"]}
+                   if value.get("source_time_semantics") else {}),
+                **({"capture_time_source": (value.get("source_time_raw") or {}).get("capture_time_source")}
+                   if capture_started_at else {}),
+            },
             "accuracy": data.get("accuracy") or {},
             "failure_reason": data.get("failure_reason"),
             "sealed_at": value["produced_at"] if data.get("status") == "sealed" else None,
@@ -465,7 +480,10 @@ class ReplayV2MetricStoreAdapter:
                 coverage_ratio=data.get("coverage_ratio"),
             )
         )
-        return [f"uav_replay_v2_traffic_metric_samples:{sample_id}"]
+        references = [f"uav_replay_v2_traffic_metric_samples:{sample_id}"]
+        if settings.rustfs_enabled:
+            references.extend(register_event_snapshot(session, value, self._evidence_storage_root))
+        return references
 
     async def query_traffic(
         self,
@@ -549,7 +567,7 @@ class ReplayV2MetricStoreAdapter:
         statement = (
             select(ReplayV2ConflictEvent, ReplayV2Mission)
             .join(ReplayV2Mission, ReplayV2Mission.id == ReplayV2ConflictEvent.mission_id)
-            .where(ReplayV2ConflictEvent.inter_id == inter_id)
+            .where(ReplayV2ConflictEvent.inter_id == inter_id, ReplayV2Mission.status != "superseded")
         )
         if source_profile_id:
             statement = statement.where(ReplayV2Mission.source_profile_id == source_profile_id)
@@ -687,6 +705,7 @@ class ReplayV2MetricStoreAdapter:
 
         async with self._session_maker() as session:
             async with session.begin():
+                await recording_write_lock(session)
                 mission = await session.get(ReplayV2Mission, mission_id)
                 if mission is None or mission.status not in {"sealed", "finalizing"}:
                     return

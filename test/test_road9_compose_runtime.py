@@ -22,6 +22,18 @@ def test_native_local_platform_defaults_to_the_complete_replay_runtime():
     source = Path("scripts/mac_local_platform.sh").read_text(encoding="utf-8")
     assert 'APP_RUNTIME_PROFILE="${APP_RUNTIME_PROFILE:-replay_v2}"' in source
     assert 'data.get(\'runtime_profile\') != sys.argv[2]' in source
+    assert 'PIPELINE_EGRESS_ENABLED="${PIPELINE_EGRESS_ENABLED:-true}"' in source
+
+
+@pytest.mark.parametrize("override,expected", [(None, "true"), ("false", "false")])
+def test_mac_platform_four_worker_default_and_override(monkeypatch, override, expected):
+    monkeypatch.setattr(run_platform.sys, "platform", "darwin")
+    monkeypatch.setattr(run_platform.os, "environ", {"DEPLOYMENT_MODE": "local"})
+    if override:
+        run_platform.os.environ["PIPELINE_EGRESS_ENABLED"] = override
+    run_platform.configure_environment()
+    assert run_platform.os.environ["PIPELINE_EGRESS_ENABLED"] == expected
+    assert run_platform.os.environ["HISTORY_SAMPLING_ENABLED"] == expected
 
 
 @pytest.mark.parametrize("mode, explicit_profile, expected", [

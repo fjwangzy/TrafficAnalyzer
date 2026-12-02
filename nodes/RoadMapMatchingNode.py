@@ -25,7 +25,7 @@ class RoadMapMatchingNode:
         cfg = config.get("road_map_matching", {})
         self.max_lateral_distance_m = float(cfg.get("max_lateral_distance_m", 2.5))
         self.bundle = load_runtime_map_bundle(config)
-        self._lanes: list[tuple[dict, object, float | None, dict]] = []
+        self._lanes = []
         self._lane_transitions: dict[str, set[str]] = {}
         if self.bundle:
             topology = self.bundle.get("topology") or {}
@@ -43,7 +43,14 @@ class RoadMapMatchingNode:
                     heading = properties.get("heading_deg")
                     if heading is None:
                         heading = link_headings.get(lane.get("link_id"))
-                    self._lanes.append((lane, shape(geometry), heading, properties))
+                    polygon = shape(geometry)
+                    if polygon.is_empty:
+                        bounds = (math.inf, math.inf, -math.inf, -math.inf)
+                    else:
+                        x0, y0, x1, y1 = polygon.bounds
+                        margin = self.max_lateral_distance_m
+                        bounds = (x0 - margin, y0 - margin, x1 + margin, y1 + margin)
+                    self._lanes.append((lane, polygon, heading, properties, bounds))
 
     def _link_headings(self, topology: dict) -> dict[str, float]:
         geometries = (self.bundle.get("geometry_enu_m") or {}).get("links") or {}
@@ -70,7 +77,7 @@ class RoadMapMatchingNode:
         return bool(self.bundle and self.bundle.get("anchor_gcj02") and self._lanes)
 
     @staticmethod
-    def _clear_road_fields(track, quality: str) -> None:
+    def _clear_road_fields(track, quality: str, timestamp: float | None = None) -> None:
         track.current_lane = None
         track.matched_lane_key = None
         track.source_lane_id = None
@@ -78,6 +85,11 @@ class RoadMapMatchingNode:
         track.map_version_id = None
         track.map_match_confidence = None
         track.road_match_quality = quality
+        lineage = getattr(track, "point_quality_lineage", None)
+        if (lineage and timestamp is not None and lineage[-1].get("timestamp_sec") == timestamp
+                and "matched_lane_key" in lineage[-1]):
+            lineage[-1].update({"matched_lane_key": None,
+                "road_match_quality": quality, "map_version_id": None})
 
     @staticmethod
     def _heading_similarity(left: float, right: float) -> float:
@@ -86,12 +98,18 @@ class RoadMapMatchingNode:
 
     def _match(
         self,
-        point: Point,
+        easting: float,
+        northing: float,
         previous_lane: str | None,
         vehicle_heading: float | None,
     ) -> tuple[dict, dict, float] | None:
         candidates: list[tuple[float, dict, dict]] = []
-        for lane, polygon, lane_heading, properties in self._lanes:
+        point = None
+        for lane, polygon, lane_heading, properties, (x0, y0, x1, y1) in self._lanes:
+            if not (x0 <= easting <= x1 and y0 <= northing <= y1):
+                continue
+            if point is None:
+                point = Point(easting, northing)
             distance = float(polygon.distance(point))
             if distance <= self.max_lateral_distance_m:
                 continuity_bonus = 0.35 if lane["local_lane_id"] == previous_lane else 0.0
@@ -136,7 +154,7 @@ class RoadMapMatchingNode:
                 "total_tracks": len(mature_tracks_of(frame_element)),
             }
             for track in active_tracks_of(frame_element).values():
-                self._clear_road_fields(track, status)
+                self._clear_road_fields(track, status, frame_element.timestamp)
             return frame_element
         frame_element.runtime_map_bundle = self.bundle
         frame_element.map_version_id = self.bundle["map_version_id"]
@@ -151,7 +169,7 @@ class RoadMapMatchingNode:
                 "total_tracks": 0,
             }
             for track in active_tracks_of(frame_element).values():
-                self._clear_road_fields(track, "quality_gate_blocked")
+                self._clear_road_fields(track, "quality_gate_blocked", frame_element.timestamp)
             return frame_element
         frame_element.road_analytics_eligible = True
         frame_element.formal_analytics_eligible = True
@@ -163,20 +181,19 @@ class RoadMapMatchingNode:
             track = mature_track_for_association(frame_element, track_id)
             if track is None:
                 continue
-            self._clear_road_fields(track, "unmatched")
-            gcj_history = [
-                point for point in (getattr(track, "trajectory_gcj02", None) or [])
-                if point is not None
-            ]
-            if not gcj_history:
+            self._clear_road_fields(track, "unmatched", frame_element.timestamp)
+            recent = (point for point in reversed(getattr(track, "trajectory_gcj02", None) or ()) if point is not None)
+            latest = next(recent, None)
+            if latest is None:
                 continue
             easting, northing = gcj02_to_enu(
-                float(gcj_history[-1][0]), float(gcj_history[-1][1]), map_anchor
+                float(latest[0]), float(latest[1]), map_anchor
             )
             previous_position = None
-            if len(gcj_history) >= 2:
+            previous = next(recent, None)
+            if previous is not None:
                 previous_position = gcj02_to_enu(
-                    float(gcj_history[-2][0]), float(gcj_history[-2][1]), map_anchor
+                    float(previous[0]), float(previous[1]), map_anchor
                 )
             vehicle_heading = None
             if previous_position:
@@ -185,7 +202,7 @@ class RoadMapMatchingNode:
                 if math.hypot(dx, dy) >= 0.2:
                     vehicle_heading = math.degrees(math.atan2(dy, dx)) % 360
             result = self._match(
-                Point(easting, northing), track.matched_lane_key, vehicle_heading
+                easting, northing, track.matched_lane_key, vehicle_heading
             )
             if result is None:
                 continue
@@ -198,6 +215,10 @@ class RoadMapMatchingNode:
             track.map_match_confidence = round(confidence, 4)
             track.road_match_quality = "verified"
             track.lane_history.append((track.matched_lane_key, frame_element.timestamp))
+            if (getattr(track, "point_quality_lineage", None)
+                    and track.point_quality_lineage[-1].get("timestamp_sec") == frame_element.timestamp):
+                track.point_quality_lineage[-1].update({"matched_lane_key": track.matched_lane_key,
+                    "road_match_quality": "verified", "map_version_id": track.map_version_id})
             matched += 1
         frame_element.lane_source = "channelized_map"
         frame_element.info["map_matching"] = {
@@ -206,4 +227,8 @@ class RoadMapMatchingNode:
             "matched_tracks": matched,
             "total_tracks": len(mature_tracks_of(frame_element)),
         }
+        from utils_local.model_outputs import complete_lane_change_outputs
+        complete_lane_change_outputs(
+            getattr(frame_element, "lane_change_events", None) or [], mature_tracks_of(frame_element)
+        )
         return frame_element

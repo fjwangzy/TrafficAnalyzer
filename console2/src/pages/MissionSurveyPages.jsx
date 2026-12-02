@@ -3,6 +3,7 @@ import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query'
 import { useLocation, useNavigate, useParams } from 'react-router-dom'
 import { ArrowLeft, ArrowRight, CalendarBlank, Camera, Check, CheckCircle, Clock, Crosshair, Drone, FilePdf, FolderOpen, Gauge, HardDrive, MapPin, Pause, PencilSimple, Play, Plus, Repeat, ShieldCheck, Trash, UploadSimple, Warning, X } from '@phosphor-icons/react'
 import { AppShell } from '../components/AppShell'
+import { useRecordingConfirmation } from '../components/RecordingConfirmation'
 import { DataTable, DetailDrawer, FilterBar, InfoRow, KpiCard, PageHeader, Panel, QualityNotice, Segmented, StatusBadge, WorkflowSteps } from '../components/Common'
 import { surveyTasks } from '../data/mockData'
 import { useAppState } from '../state/AppState'
@@ -14,12 +15,21 @@ const missionTabs = [
   { value: 'fleet', label: '无人机' }, { value: 'sources', label: '数据源' }, { value: 'plans', label: '飞行计划' }, { value: 'missions', label: '执行记录' },
 ]
 
+const scanReasons = {
+  scan_video_unreadable: '视频文件无法读取',
+  scan_telemetry_missing: '待配对遥测',
+  scan_telemetry_ambiguous: '存在多个可能的遥测文件',
+  scan_telemetry_invalid: '遥测文件无法解析',
+  scan_intersection_unmatched: '待确认所属路口',
+}
+
 export function DronesPage() {
   const location = useLocation()
   const navigate = useNavigate()
   const { dispatch } = useAppState()
   const { platformRole } = useAuth()
   const queryClient = useQueryClient()
+  const recordingConfirmation = useRecordingConfirmation()
   const params = new URLSearchParams(location.search)
   const requestedTab = params.get('tab') || 'fleet'
   const tab = requestedTab === 'drones' ? 'fleet' : requestedTab
@@ -27,6 +37,7 @@ export function DronesPage() {
   const [selectedId, setSelectedId] = useState(initialDroneId)
   const [createMode, setCreateMode] = useState(null)
   const [actionError, setActionError] = useState('')
+  const [showScanDetails, setShowScanDetails] = useState(false)
   const isAdmin = platformRole === 'admin'
   const dronesQuery = useQuery({ queryKey: ['s9-drones'], queryFn: platformApi.drones, refetchInterval: 10_000 })
   const sourcesQuery = useQuery({ queryKey: ['s9-sources'], queryFn: platformApi.sources, refetchInterval: 30_000 })
@@ -43,16 +54,22 @@ export function DronesPage() {
   const missions = missionsQuery.data || []
   const refresh = () => queryClient.invalidateQueries({ predicate: (query) => String(query.queryKey[0]).startsWith('s9-') })
   const notify = (text, tone = 'success') => dispatch({ type: 'TOAST', value: { tone, text } })
+  const scanMutation = useMutation({
+    mutationFn: platformApi.scanSources,
+    onMutate: () => setShowScanDetails(false),
+    onSuccess: refresh,
+  })
+  const scan = scanMutation.data
   const actionMutation = useMutation({
     mutationFn: ({ kind, record }) => {
       if (kind === 'validate') return platformApi.validateSource(record.drone_id, record.profile_id)
       if (kind === 'enable' || kind === 'pause' || kind === 'retire') return platformApi.flightPlanAction(record.id, kind, record.revision)
       if (kind === 'stop') return platformApi.stopMission(record.id, 'Console2 人工停止')
-      if (kind === 'retry') return platformApi.retryMission(record.id, 'Console2 人工重试')
+      if (kind === 'retry') return recordingConfirmation.run((token) => token ? platformApi.retryMission(record.id, 'Console2 人工重试', token) : platformApi.retryMission(record.id, 'Console2 人工重试'))
       if (kind === 'toggle-drone') return platformApi.updateDrone(record.id, { revision: record.revision, enabled: !record.enabled })
       throw new Error('未知操作')
     },
-    onSuccess: (_, variables) => { setActionError(''); refresh(); setSelectedId(null); notify(`${variables.kind} 操作已持久化`) },
+    onSuccess: (result, variables) => { if (result === null) return; setActionError(''); refresh(); setSelectedId(null); notify(`${variables.kind} 操作已持久化`) },
     onError: (error) => setActionError(apiErrorMessage(error)),
   })
   const createMutation = useMutation({
@@ -60,15 +77,15 @@ export function DronesPage() {
       if (mode === 'fleet') return platformApi.createDrone(body)
       if (mode === 'sources') return platformApi.createSource(body.drone_id, body.payload)
       if (mode === 'plans') return platformApi.createFlightPlan(body)
-      return platformApi.createMission(body)
+      return recordingConfirmation.run((token) => platformApi.createMission(token ? { ...body, confirmation_token: token } : body))
     },
-    onSuccess: () => { setCreateMode(null); setActionError(''); refresh(); notify('配置已写入 road9') },
+    onSuccess: (result) => { if (result === null) return; setCreateMode(null); setActionError(''); refresh(); notify('配置已写入 road9') },
     onError: (error) => setActionError(apiErrorMessage(error)),
   })
   const cameraMutation = useMutation({
     mutationFn: ({ kind, drone, sourceProfileId, frameStride, mission }) => {
       if (kind === 'stop') return platformApi.stopMission(mission.id, 'Console2 路口摄像头人工停止')
-      return platformApi.createMission({
+      const body = {
         name: `实时检测 · ${drone.intersection_name || drone.name}`,
         drone_id: drone.id,
         source_profile_id: sourceProfileId,
@@ -76,9 +93,10 @@ export function DronesPage() {
         frame_stride: frameStride,
         ...(drone.default_road_data_version ? { road_data_version: drone.default_road_data_version } : {}),
         scheduled_end_at: new Date(Date.now() + 3_600_000).toISOString(),
-      })
+      }
+      return recordingConfirmation.run((token) => platformApi.createMission(token ? { ...body, confirmation_token: token } : body))
     },
-    onSuccess: (_, variables) => { setActionError(''); refresh(); notify(variables.kind === 'stop' ? '摄像头已停止并保留 Mission 记录' : '检测 Pipeline 已启动') },
+    onSuccess: (result, variables) => { if (result === null) return; setActionError(''); refresh(); notify(variables.kind === 'stop' ? '摄像头已停止并保留 Mission 记录' : '检测 Pipeline 已启动') },
     onError: (error) => setActionError(apiErrorMessage(error)),
   })
   const rows = useMemo(() => {
@@ -86,7 +104,10 @@ export function DronesPage() {
       const current = missions.find((mission) => mission.drone_id === drone.id && ['starting', 'running'].includes(mission.status))
       return { ...drone, battery: drone.battery_pct, intersection: drone.current_intersection_id || drone.default_inter_id || '—', source: drone.default_video_source_id || '—', mission: current?.id, telemetryAt: drone.last_telemetry?.timestamp ? new Date(drone.last_telemetry.timestamp * 1000).toLocaleTimeString() : '—' }
     })
-    if (tab === 'sources') return sources.map((source) => ({ ...source, id: source.profile_id, status: source.validation_status, kind: `${source.video.source_type.toUpperCase()} + ${source.telemetry.source_type.toUpperCase()}`, drone: source.drone_id, checkedAt: formatDate(source.validated_at), detail: source.validation_error_code || `${source.video.location_hint} · ${source.telemetry.location_hint}` }))
+    if (tab === 'sources') return sources.map((source) => {
+      const drone = drones.find((item) => item.id === source.drone_id)
+      return { ...source, id: source.profile_id, status: source.validation_status, kind: `${source.video.source_type.toUpperCase()} + ${source.telemetry.source_type.toUpperCase()}`, drone: source.drone_id, intersection: drone?.intersection_name || drone?.default_inter_id || '—', checkedAt: formatDate(source.validated_at), detail: scanReasons[source.validation_error_code] || source.validation_error_code || `${source.video.location_hint} · ${source.telemetry.location_hint}` }
+    })
     if (tab === 'plans') return plans.map((plan) => ({ ...plan, status: plan.state, drone: plan.drone_id, type: plan.schedule.type, scheduleLabel: scheduleLabel(plan.schedule, plan.timezone), next: '通过窗口预览查询' }))
     return missions.map((mission) => ({ ...mission, plan: mission.flight_plan_id || mission.trigger_type, drone: mission.drone_id, scheduled: formatDate(mission.scheduled_start_at), actual: formatDate(mission.actual_start_at), deviation: startDeviation(mission), pipelineStatus: mission.pipeline?.observed_status || '—', reason: mission.reason_code || mission.error_message || '—' }))
   }, [tab, drones, sources, plans, missions])
@@ -120,12 +141,22 @@ export function DronesPage() {
   const loading = [dronesQuery, sourcesQuery, plansQuery, missionsQuery].some((query) => query.isLoading)
   const queryError = [dronesQuery, sourcesQuery, plansQuery, missionsQuery].find((query) => query.error)?.error
   return <AppShell pageTitle='无人机与飞行计划'>
-    <PageHeader eyebrow='S9 · 无人机对接' title='无人机与飞行计划' description='管理设备、RTSP+MQTT/MP4+SRT或DJI JSON数据源、单次/周期计划和 Mission 执行审计；这里只启停 AI Pipeline，不下发飞控。' meta='road9 持久化 · 调度扫描 5s' actions={<button className='primary-button' disabled={!isAdmin} onClick={startCreate}><Plus size={15} /> {tab === 'plans' ? '新建飞行计划' : tab === 'sources' ? '登记数据源' : tab === 'missions' ? '新建手动 Mission' : '登记无人机'}</button>} />
+    <PageHeader title='无人机与飞行计划' actions={tab === 'fleet' ? <>
+      <button className='secondary-button' disabled={!isAdmin} onClick={startCreate}><Plus size={15} /> 手动登记无人机</button>
+      <button className='primary-button' disabled={!isAdmin || scanMutation.isPending} onClick={() => scanMutation.mutate()}><FolderOpen size={15} /> {scanMutation.isPending ? '正在扫描视频目录…' : '识别数据源'}</button>
+    </> : <button className='primary-button' disabled={!isAdmin} onClick={startCreate}><Plus size={15} /> {tab === 'plans' ? '新建飞行计划' : tab === 'sources' ? '登记数据源' : '新建手动 Mission'}</button>} />
     <div className='page-tabs'>{missionTabs.map((item) => <button key={item.value} className={tab === item.value ? 'active' : ''} onClick={() => changeTab(item.value)}>{item.label}<span>{item.value === 'fleet' ? drones.length : item.value === 'sources' ? sources.length : item.value === 'plans' ? plans.length : missions.length}</span></button>)}</div>
+    {tab === 'fleet' && <div aria-live='polite'>
+      {scanMutation.isError && <QualityNotice tone='danger' title='数据源识别失败'>{apiErrorMessage(scanMutation.error)}</QualityNotice>}
+      {scan && <QualityNotice tone={scan.pending ? 'warning' : 'success'} title='视频目录扫描完成'>
+        {`扫描 ${scan.scanned} 个视频 · 新增 ${scan.registered} · 更新 ${scan.updated} · 待处理 ${scan.pending} · 未变更 ${scan.unchanged}`}
+        {scan.items.length > 0 && <> · <button className='text-button' onClick={() => setShowScanDetails(true)}>查看扫描结果</button></>}
+      </QualityNotice>}
+    </div>}
     {loading && <QualityNotice title='正在读取 road9'>无人机、数据源、计划和 Mission 正在同步。</QualityNotice>}
     {(queryError || actionError) && <QualityNotice tone='danger' title='数据不可用'>{actionError || apiErrorMessage(queryError)}</QualityNotice>}
     {tab === 'fleet' && <><div className='kpi-grid four'><KpiCard icon={Drone} label='登记无人机' value={drones.length} unit='架' detail={`${drones.filter((item) => item.enabled).length} 已启用`} /><KpiCard icon={Play} label='执行任务' value={missions.filter((item) => item.status === 'running').length} unit='个' tone='cyan' /><KpiCard icon={Gauge} label='遥测有效' value={drones.filter((item) => item.telemetry_status === 'fresh').length} unit='架' detail='由遥测新鲜度派生' tone='amber' /><KpiCard icon={Warning} label='保障缺口' value={drones.filter((item) => !item.enabled || item.status === 'offline').length} unit='项' tone='red' /></div><ReplayCameraControls drones={drones} sources={sources} missions={missions} isAdmin={isAdmin} pending={cameraMutation.isPending} onAction={(payload) => cameraMutation.mutate(payload)} /><Panel title='无人机档案' subtitle='静态设备记录不等于在线；在线状态由遥测新鲜度共同判定'><DataTable onRowClick={selectRecord} rows={rows} columns={[{ key: 'status', label: '状态', render: (value) => <StatusBadge value={value} /> }, { key: 'id', label: '无人机 ID' }, { key: 'battery', label: '电量', render: (value) => value == null ? '—' : `${value}%` }, { key: 'intersection', label: '当前路口' }, { key: 'source', label: '默认源' }, { key: 'mission', label: '当前 Mission', render: (value) => value || '—' }, { key: 'telemetryAt', label: '最后遥测' }]} /></Panel></>}
-    {tab === 'sources' && <><QualityNotice tone='info' title='敏感信息已脱敏'>页面只展示文件名或主机摘要和 secret reference 是否存在，不返回完整路径或凭据。</QualityNotice><Panel title='数据源' subtitle='实时源和本地回放源分别校验'><DataTable rows={rows} onRowClick={selectRecord} columns={[{ key: 'status', label: '校验状态', render: (value) => <StatusBadge value={value} /> }, { key: 'id', label: '数据源 ID' }, { key: 'kind', label: '类型' }, { key: 'drone', label: '配对无人机' }, { key: 'enabled', label: '启用', render: (value) => value ? '是' : '否' }, { key: 'checkedAt', label: '最近验证' }, { key: 'detail', label: '验证摘要' }]} /></Panel></>}
+    {tab === 'sources' && <><QualityNotice tone='info' title='敏感信息已脱敏'>页面只展示文件名或主机摘要和 secret reference 是否存在，不返回完整路径或凭据。</QualityNotice><Panel title='数据源' subtitle='实时源和本地回放源分别校验'><DataTable rows={rows} onRowClick={selectRecord} columns={[{ key: 'status', label: '校验状态', render: (value) => <StatusBadge value={value} /> }, { key: 'display_name', label: '数据源名称' }, { key: 'id', label: '数据源 ID' }, { key: 'kind', label: '类型' }, { key: 'drone', label: '配对无人机' }, { key: 'intersection', label: '关联路口' }, { key: 'enabled', label: '启用', render: (value) => value ? '是' : '否' }, { key: 'checkedAt', label: '最近验证' }, { key: 'detail', label: '验证摘要' }]} /></Panel></>}
     {tab === 'plans' && <><FilterBar result={`${plans.length} 个持久化计划`}><label>状态<select><option>全部</option><option>已启用</option><option>草稿</option></select></label></FilterBar><Panel title='飞行计划' subtitle='启用前检查数据源、RoadContext、跨午夜、例外日期和同无人机冲突'><DataTable rows={rows} onRowClick={selectRecord} columns={[{ key: 'status', label: '状态', render: (value) => <StatusBadge value={value} /> }, { key: 'name', label: '计划名称' }, { key: 'drone', label: '无人机' }, { key: 'type', label: '类型' }, { key: 'scheduleLabel', label: '时间窗口' }, { key: 'timezone', label: '业务时区' }, { key: 'revision', label: 'Revision' }]} /></Panel></>}
     {tab === 'missions' && <><div className='kpi-grid four'><KpiCard icon={Play} label='运行中' value={missions.filter((item) => item.status === 'running').length} unit='个' tone='cyan' /><KpiCard icon={CheckCircle} label='已完成' value={missions.filter((item) => item.status === 'completed').length} unit='个' tone='green' /><KpiCard icon={Warning} label='失败' value={missions.filter((item) => item.status === 'failed').length} unit='个' tone='red' /><KpiCard icon={Clock} label='错过窗口' value={missions.filter((item) => item.reason_code === 'window_missed').length} unit='个' detail='不自动补跑' /></div><Panel title='Mission 执行记录' subtitle='Mission 业务状态与 Pipeline 进程状态分别表达'><DataTable rows={rows} onRowClick={selectRecord} columns={[{ key: 'status', label: 'Mission', render: (value) => <StatusBadge value={value} /> }, { key: 'id', label: 'Mission ID' }, { key: 'plan', label: '计划' }, { key: 'drone', label: '无人机' }, { key: 'scheduled', label: '计划时间' }, { key: 'actual', label: '实际启动' }, { key: 'deviation', label: '偏差' }, { key: 'pipelineStatus', label: 'Pipeline', render: (value) => value === '—' ? '—' : <StatusBadge value={value} /> }, { key: 'reason', label: '完成/失败原因' }]} /></Panel></>}
     {selectedRecord && <DetailDrawer title={selectedRecord.name || selectedRecord.id} subtitle={tab === 'plans' ? 'FlightPlan 详情' : tab === 'missions' ? 'Mission 审计详情' : tab === 'sources' ? '数据源验证详情' : '无人机详情'} onClose={closeRecord} footer={<RecordActions tab={tab} record={selectedRecord} isAdmin={isAdmin} pending={actionMutation.isPending} onAction={(kind) => actionMutation.mutate({ kind, record: selectedRecord })} onClose={closeRecord} />}>
@@ -134,7 +165,15 @@ export function DronesPage() {
       {tab === 'sources' && <SourceResultsPanel result={sourceResultsQuery.data} loading={sourceResultsQuery.isLoading} error={sourceResultsQuery.error} navigate={navigate} />}
       {tab === 'missions' && <Panel title='执行时间线'><div className='state-timeline'>{['计划窗口到期', `实际启动 · ${selectedRecord.actual}`, `Pipeline · ${selectedRecord.pipelineStatus}`, `Mission · ${selectedRecord.status}`, selectedRecord.reason !== '—' ? `原因 · ${selectedRecord.reason}` : '持续运行中'].map((item, index) => <div key={item} className={index === 4 ? 'current' : ''}><i /><span>{item}</span></div>)}</div></Panel>}
     </DetailDrawer>}
+    {recordingConfirmation.dialog}
     {createMode && <S9CreateDrawer mode={createMode} drones={drones} sources={sources} onClose={() => setCreateMode(null)} pending={createMutation.isPending} onSubmit={(body) => createMutation.mutate({ mode: createMode, body })} />}
+    {tab === 'fleet' && showScanDetails && scan && <DetailDrawer title='数据源识别结果' onClose={() => setShowScanDetails(false)}>
+      <DataTable rowKey='profile_id' rows={scan.items} columns={[
+        { key: 'file_name', label: '视频文件' },
+        { key: 'intersection_name', label: '关联路口', render: (value) => value || '待确认' },
+        { key: 'reason_code', label: '登记结果', render: (value, row) => scanReasons[value] || (row.action === 'updated' ? '已更新' : '已登记') },
+      ]} />
+    </DetailDrawer>}
   </AppShell>
 }
 
@@ -173,7 +212,9 @@ function scheduleLabel(schedule = {}, timezone) {
 function ReplayCameraControls({ drones, sources, missions, isAdmin, pending, onAction }) {
   const [selection, setSelection] = useState({})
   const [strideSelection, setStrideSelection] = useState({})
-  const cameras = drones.filter((drone) => drone.default_inter_id && sources.some((source) => source.drone_id === drone.id && source.mode === 'local'))
+  const cameras = drones.filter((drone) => drone.default_inter_id && sources.some((source) =>
+    source.drone_id === drone.id && source.mode === 'local' && !scanReasons[source.validation_error_code]
+  ))
   if (!cameras.length) return <QualityNotice tone='info' title='暂无回放摄像头'>登记本地 MP4 + SRT/JSON 数据源后，可在这里按路口独立启动检测。</QualityNotice>
   return <Panel title='路口实时检测控制' subtitle='每个路口同一时间只运行一个 Mission；不同路口可独立启停'>
     <div className='replay-camera-grid'>

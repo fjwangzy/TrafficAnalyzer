@@ -21,6 +21,7 @@ from app.models.replay_v2 import (
     ReplayV2ConflictEvent,
     ReplayV2MessageInbox,
     ReplayV2Mission,
+    replay_time_quality,
 )
 from app.models.survey import (
     AiEvent,
@@ -30,6 +31,8 @@ from app.models.survey import (
     SurveyReport,
     SurveyTask,
 )
+from app.services.event_keyframe_archive import archive_reference_fields
+from app.services.recording_results import is_superseded, recording_write_lock
 
 
 def _event_id(prefix: str, value: str) -> str:
@@ -175,6 +178,9 @@ class EventCenter:
 
     async def record_alert(self, alert: dict, context: dict | None = None) -> dict:
         async with self._sessions() as session:
+            await recording_write_lock(session)
+            if await is_superseded(session, context or {}):
+                return {}
             await self._add_alert(session, alert, context or {})
             await session.commit()
             row = (
@@ -240,6 +246,7 @@ class EventCenter:
     async def materialize_quality_events(self) -> int:
         """Create real quality-gap events from measured telemetry time gaps."""
         async with self._sessions() as session:
+            await recording_write_lock(session)
             rows = (
                 await session.execute(
                     select(TelemetryMetric)
@@ -330,7 +337,7 @@ class EventCenter:
         async with self._sessions() as session:
             ai_rows = []
             if event_type != "conflict":
-                ai_statement = select(AiEvent)
+                ai_statement = select(AiEvent).where(AiEvent.superseded_at.is_(None))
                 if event_type:
                     ai_statement = ai_statement.where(AiEvent.event_type == event_type)
                 if inter_id:
@@ -344,7 +351,7 @@ class EventCenter:
                 ).scalars().all()
             conflict_rows = []
             if event_type in {None, "conflict"}:
-                conflict_statement = select(ConflictEvent)
+                conflict_statement = select(ConflictEvent).where(ConflictEvent.superseded_at.is_(None))
                 if inter_id:
                     conflict_statement = conflict_statement.where(ConflictEvent.inter_id == inter_id)
                 if source_profile_id:
@@ -366,6 +373,7 @@ class EventCenter:
                         ReplayV2Mission,
                         ReplayV2Mission.id == ReplayV2ConflictEvent.mission_id,
                     )
+                    .where(ReplayV2Mission.status != "superseded")
                 )
                 if inter_id:
                     replay_statement = replay_statement.where(
@@ -487,6 +495,19 @@ class EventCenter:
                         )
                     ).scalar_one_or_none()
                     result = self._conflict_dict(conflict, review)
+            refs = result.get("evidence_refs") or []
+            if refs and result.get("source_kind") != "replay_v2_conflict" and result.get("event_type") != "multiple_conflicts":
+                evidence_ids = [ref["id"] for ref in refs if isinstance(ref, dict) and ref.get("id")]
+                if evidence_ids:
+                    items = (await session.scalars(
+                        select(EvidenceItem).where(EvidenceItem.id.in_(evidence_ids))
+                    )).all()
+                    archive_fields = {item.id: archive_reference_fields(item) for item in items}
+                    result["evidence_refs"] = [
+                        {**ref, **archive_fields.get(ref.get("id"), {})} if isinstance(ref, dict) else ref
+                        for ref in refs
+                    ]
+                    result["payload"] = {**result["payload"], "evidence_refs": result["evidence_refs"]}
             if result.get("source_kind") == "replay_v2_conflict":
                 result["related_tracks"] = []
                 result["context_tracks"] = []
@@ -511,8 +532,8 @@ class EventCenter:
         async with self._sessions() as session:
             async with session.begin():
                 row = await session.get(AiEvent, event_id, with_for_update=True)
-                if row is None:
-                    raise LookupError("AI event not found")
+                if row is None or getattr(row, "superseded_at", None):
+                    raise LookupError("AI event not found in current results")
                 if row.review_revision != expected_revision:
                     raise RuntimeError("event review revision mismatch")
                 row.review_status = review_status
@@ -677,6 +698,7 @@ class EventCenter:
             "pipeline_id": payload.get("pipeline_id"),
             "source_profile_id": payload.get("source_profile_id"),
             "review_status": row.review_status,
+            **({"review_supported": False, "historical_result": True} if getattr(row, "superseded_at", None) else {}),
             "review_revision": row.review_revision,
             "review_reason": row.review_reason,
             "reviewed_at": row.reviewed_at.isoformat() if row.reviewed_at else None,
@@ -712,6 +734,7 @@ class EventCenter:
             "pipeline_id": row.pipeline_id,
             "source_profile_id": row.source_profile_id,
             "review_status": review_status,
+            **({"review_supported": False, "historical_result": True} if getattr(row, "superseded_at", None) else {}),
             "review_revision": review.revision if review else 1,
             "review_reason": review.review_reason if review else None,
             "reviewed_at": review.reviewed_at.isoformat() if review else None,
@@ -750,6 +773,7 @@ class EventCenter:
                 "kind": item.kind,
                 "url": f"/api/v1/survey-evidence/{item.id}/content",
                 "sha256": item.sha256,
+                **archive_reference_fields(item),
             })
         for references in result.values():
             references.sort(key=lambda item: kind_order.get(item["kind"], 99))
@@ -774,11 +798,7 @@ class EventCenter:
         )
         algorithm_versions = dict(getattr(mission, "algorithm_versions", None) or {})
         historical_replay = row.prediction_type == "historical_detector_output"
-        time_quality = (
-            "reconstructed"
-            if algorithm_versions.get("source_time_semantics") == "reconstructed"
-            else "verified"
-        )
+        time_quality = replay_time_quality(algorithm_versions)
         payload = {
             "offset_ms": row.offset_ms,
             "prediction_type": row.prediction_type,
@@ -832,6 +852,7 @@ class EventCenter:
             "review_reason": None,
             "reviewed_at": None,
             "review_supported": False,
+            "historical_result": getattr(mission, "status", None) == "superseded",
             "delivery_status": "not_queued",
             "evidence_refs": evidence_refs or [],
             "payload": payload,

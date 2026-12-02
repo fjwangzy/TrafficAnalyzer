@@ -222,21 +222,15 @@ class MetricStoreContractTest(unittest.IsolatedAsyncioTestCase):
     def test_snapshot_evidence_links_package_for_foreign_key_ordering(self):
         payload = self._stats_payload("stats-evidence-1", 3)
         payload["data"].update({
-            "event_snapshot_jpeg": base64.b64encode(b"jpeg").decode(),
+            "event_snapshot_jpeg": base64.b64encode(b"\xff\xd8jpeg\xff\xd9").decode(),
             "event_snapshot_width": 960,
             "event_snapshot_height": 540,
         })
         envelope = MessageEnvelope(payload, "uav_statistics", 0, 4)
         normalized = self.adapter._normalize(envelope)
         session = _RecordingSession()
-        stored = SimpleNamespace(
-            storage_key="objects/aa/key",
-            sha256="a" * 64,
-            size_bytes=4,
-        )
-        with patch(
-            "app.services.metric_store.ContentAddressedStore.ingest_bytes",
-            return_value=stored,
+        with tempfile.TemporaryDirectory() as directory, patch(
+            "app.services.metric_store.settings.survey_storage_dir", directory
         ):
             self.adapter._add_stats(session, envelope, normalized)
 

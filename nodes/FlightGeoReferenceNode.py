@@ -1,12 +1,13 @@
 """Resolve frame-level map context without participating in target association."""
 
 from __future__ import annotations
+from utils_local.flight_policy import make_classifier
+from utils_local.flight_motion import FlightPhaseSnapshot
 
 import numpy as np
 
 from elements.FrameElement import FrameElement
 from elements.VideoEndBreakElement import VideoEndBreakElement
-from utils_local.flight_motion import FlightMotionClassifier
 from utils_local.homography import (
     is_valid_homography,
 )
@@ -24,35 +25,7 @@ class FlightGeoReferenceNode:
     """Own flight phase, absolute frame projection and camera-motion quality."""
 
     def __init__(self, config: dict) -> None:
-        motion = config.get("flight_motion", {})
-        self._classifier = FlightMotionClassifier(
-            hover_speed_mps=motion.get(
-                "hover_enter_speed_mps", motion.get("hover_speed_mps", 1.0)
-            ),
-            hover_confirm_sec=motion.get("hover_confirm_sec", 15.0),
-            cruise_max_speed_mps=motion.get(
-                "max_cruise_speed_mps", motion.get("cruise_max_speed_mps", 12.0)
-            ),
-            max_nadir_deviation_deg=motion.get("max_nadir_deviation_deg", 10.0),
-            max_roll_deg=motion.get("max_roll_deg", 5.0),
-            allow_roll_with_visual_validation=motion.get(
-                "allow_roll_with_visual_validation", False
-            ),
-            max_roll_visual_validation_deg=motion.get(
-                "max_roll_visual_validation_deg", 15.0
-            ),
-            max_vertical_speed_mps=motion.get("max_vertical_speed_mps", 2.0),
-            max_yaw_rate_dps=motion.get("max_yaw_rate_dps", 15.0),
-            max_zoom_drift_ratio=motion.get("max_zoom_drift_ratio", 0.02),
-            speed_consistency_mps=motion.get("speed_consistency_mps", 3.0),
-            speed_inconsistency_confirm_sec=motion.get(
-                "speed_inconsistency_confirm_sec", 1.0
-            ),
-            hover_exit_speed_mps=motion.get("hover_exit_speed_mps", 1.5),
-            hover_max_radius_p95_m=motion.get("hover_max_radius_p95_m", 5.0),
-            hover_exit_radius_m=motion.get("hover_exit_radius_m", 8.0),
-            hover_exit_confirm_sec=motion.get("hover_exit_confirm_sec", 2.0),
-        )
+        self._classifier = make_classifier(config)
         quality = config.get("geo_reference", {})
         self._require_visual = bool(quality.get("require_visual_validation", True))
         self._max_pose_visual_p95 = float(
@@ -86,7 +59,8 @@ class FlightGeoReferenceNode:
         if isinstance(frame_element, VideoEndBreakElement):
             return frame_element
 
-        phase = self._classifier.observe(getattr(frame_element, "telemetry", None))
+        phase_data = getattr(frame_element, "flight_phase_snapshot", None)
+        phase = FlightPhaseSnapshot(**phase_data) if phase_data is not None else self._classifier.observe(getattr(frame_element, "telemetry", None))
         frame_element.flight_phase = phase.phase
         if phase.phase != self._previous_phase:
             self._flight_segment_index += 1
@@ -158,7 +132,8 @@ class FlightGeoReferenceNode:
             geo_reasons.append("flight_pose_not_eligible")
         if phase.phase not in {"hover_verified", "cruise_nadir"}:
             geo_reasons.append("flight_phase_not_verified")
-        if self._require_visual and visual.get("status") not in {"verified", "bootstrap"}:
+        hover_pose_only = bool((getattr(frame_element, "motion_policy", None) or {}).get("compensation_disabled")) and phase.phase == "hover_verified" and phase.formal_pose_eligible and not phase.reasons
+        if self._require_visual and not hover_pose_only and visual.get("status") not in {"verified", "bootstrap"}:
             visual.setdefault("reasons", []).append("visual_warp_not_verified")
             geo_reasons.extend(visual.get("reasons") or [])
         detection_diagnostics = (
@@ -204,6 +179,7 @@ class FlightGeoReferenceNode:
                 "reasons": list(phase.reasons),
             },
             "visual_warp": visual,
+            "quality_basis": "telemetry_pose" if hover_pose_only else "visual_pose",
             "detection_geometry": detection_diagnostics,
             "current_frame_matrix": {
                 "status": "verified" if current_frame_matrix_valid else "unavailable"

@@ -6,6 +6,7 @@
   bbox ±3px 抖动下车速波动 <2km/h。
 """
 import math
+from utils_local.analytics_schedule import analysis_due
 
 import numpy as np
 
@@ -33,6 +34,7 @@ class SpeedEstimationNode:
 
     @staticmethod
     def _clear_current_world_motion(track) -> None:
+        track.speed_computed_at = None
         track.velocity_ms = None
         track.speed_kmh = None
         track.avg_speed_kmh = None
@@ -70,7 +72,11 @@ class SpeedEstimationNode:
         if not self.enabled:
             return frame_element
 
+        due = analysis_due(frame_element, "speed")
+        frame_element.analysis_freshness = {"speed": {"computed_this_frame": due, "source_timestamp": float(frame_element.timestamp) if due else None}}
+
         if not getattr(frame_element, "geo_analytics_eligible", False):
+            frame_element.analysis_freshness["speed"] = {"computed_this_frame": False, "source_timestamp": None, "status": "quality_invalid"}
             for track in active_tracks_of(frame_element).values():
                 self._clear_current_world_motion(track)
             return frame_element
@@ -97,11 +103,15 @@ class SpeedEstimationNode:
                 self._clear_current_world_motion(track)
                 continue
 
+            refreshed = (getattr(frame_element, "analytics_schedule", None) or {}).get("refresh_ids", [])
+            if not due and getattr(track, "association_id", track.id) not in refreshed:
+                continue
             true_vel = self._robust_velocity_ms(world_history)
             if true_vel is None:
                 self._clear_current_world_motion(track)
                 continue
             speed_ms = float(np.linalg.norm(true_vel))
+            track.speed_computed_at = float(frame_element.timestamp)
             track.velocity_ms = true_vel
             track.speed_kmh = speed_ms * 3.6
             if speed_ms > 0.5:
@@ -125,4 +135,17 @@ class SpeedEstimationNode:
                 else max(track.max_speed_kmh, track.speed_kmh)
             )
 
+        computed = [
+            track.speed_computed_at
+            for track in mature_tracks_of(frame_element).values()
+            if track.speed_kmh is not None and getattr(track, "speed_computed_at", None) is not None
+        ]
+        fresh = sum(value == float(frame_element.timestamp) for value in computed)
+        frame_element.analysis_freshness["speed"] = {
+            "computed_this_frame": fresh > 0,
+            "source_timestamp": float(frame_element.timestamp) if computed and fresh == len(computed) else None,
+            "valid_tracks": len(computed), "fresh_tracks": fresh,
+            "oldest_source_timestamp": min(computed) if computed else None,
+            "max_age_sec": max(0., float(frame_element.timestamp) - min(computed)) if computed else None,
+        }
         return frame_element

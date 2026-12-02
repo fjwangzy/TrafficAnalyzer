@@ -13,7 +13,7 @@ from fastapi import (
     UploadFile,
     status,
 )
-from fastapi.responses import FileResponse
+from fastapi.responses import FileResponse, Response
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.core.database import get_db
@@ -26,6 +26,7 @@ from app.schemas.survey import (
     SurveyAssetImport,
     SurveyTaskCreate,
 )
+from app.services.event_keyframe_archive import PENDING, RustFSUnavailable, archive_status
 from app.services.survey_service import SurveyService
 
 router = APIRouter(prefix="/survey-tasks", tags=["survey"])
@@ -51,6 +52,8 @@ def _request_id(request: Request, idempotency_key: str | None = None) -> str | N
 
 
 def _raise_domain_error(exc: Exception) -> None:
+    if isinstance(exc, RustFSUnavailable):
+        raise HTTPException(status_code=503, detail=str(exc))
     if isinstance(exc, LookupError):
         raise HTTPException(status_code=404, detail=str(exc))
     if isinstance(exc, PermissionError):
@@ -358,16 +361,17 @@ async def deliver_report(
 async def survey_evidence_content(evidence_id: str, request: Request, db: AsyncSession = Depends(get_db)):
     actor_id, role, _ = _actor(request)
     try:
-        item, path = await SurveyService(db).evidence_item(evidence_id, actor_id, role)
-        return FileResponse(
-            path,
-            media_type=item.media_type,
-            filename=None,
-            headers={
-                "ETag": f'"{item.sha256}"',
-                "X-Content-SHA256": item.sha256,
-                "X-Storage-Backend": item.storage_backend,
-            },
-        )
+        item, content = await SurveyService(db).evidence_item(evidence_id, actor_id, role)
+        headers = {
+            "ETag": f'"{item.sha256}"',
+            "X-Content-SHA256": item.sha256,
+            "X-Storage-Backend": "managed" if item.storage_backend == PENDING else item.storage_backend,
+            "X-Evidence-Archive-Status": archive_status(item.storage_backend),
+            "X-Evidence-Integrity-Status": "hash_verified",
+            "Cache-Control": "private, no-store",
+        }
+        if isinstance(content, bytes):
+            return Response(content, media_type=item.media_type, headers=headers)
+        return FileResponse(content, media_type=item.media_type, headers=headers)
     except Exception as exc:
         _raise_domain_error(exc)

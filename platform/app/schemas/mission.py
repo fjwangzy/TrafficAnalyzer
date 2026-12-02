@@ -151,6 +151,7 @@ class MissionCreate(BaseModel):
         description="Process one out of every N source frames; Platform defaults to 3",
     )
     scheduled_end_at: datetime | None = None
+    confirmation_token: str | None = Field(default=None, pattern=r"^[0-9a-f]{64}$")
 
     @model_validator(mode="after")
     def valid_shape(self):
@@ -163,3 +164,4 @@ class MissionCreate(BaseModel):
 
 class MissionAction(BaseModel):
     reason: str = Field(min_length=1, max_length=500)
+    confirmation_token: str | None = Field(default=None, pattern=r"^[0-9a-f]{64}$")

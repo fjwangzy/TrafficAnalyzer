@@ -4,6 +4,14 @@
 
 # PROJECT_STRUCTURE.md — TrafficAnalyzer 当前项目结构
 
+## 2026-12-01 PG轨迹导出
+
+platform/app/services/trajectory_geojson.py负责只读快照查询、分批点读取及临时文件输出；trajectories API提供鉴权附件接口，Console轨迹研判提供单任务下载入口。platform/tests/test_trajectory_geojson.py及增量入库集成夹具覆盖导出。GeoJsonExportNode和SpatialFeatureSpool已从正式管道移除，仍保留历史独立工具测试。
+
+## 2026-12-01 分模式分析工具
+
+utils_local/flight_policy.py负责遥测模式策略，analytics_schedule.py负责处理帧调度及任务配置恢复，conflict_comparison.py仅供离线同车对事件窗口匹配。scripts/benchmark_analytics_modes.py复放固定检测输入，evaluate_conflict_cadence.py验证构造正例，collect_local_fps.py运行原生真实入口并隔离输出。新增回归test/test_analytics_modes.py和test/test_conflict_comparison.py；本机结果见FPS_MODES_VALIDATION_20261201.md。
+
 ## 2026-11-03 四进程与事件采样模块
 
 services/PipelineEgress.py实现持久增量通道、只读发送帧、轨迹重建和归档worker；elements/RenderSnapshot.py为显示视图；nodes/EgressEvidenceNode.py保留图像owner并交付证据引用；utils_local/trajectory_sampling.py提供时间误差简化和全量统计摘要，track_message_codec.py提供大轨迹点数组的有界gzip传输，pipeline_processes.py管理故障清理。现有MissionTrajectoryArchive负责完整事实优先和最终采样；Platform沿用JSON字段入库、基于摘要聚合。检测入口仍为main_optimized.py；不是新增Platform微服务。测试与完整包说明见FOUR_PROCESS_SAMPLING_20261103.md。
@@ -306,3 +314,13 @@ db_readonly_checks.sql提供新生产目标ycx_prod.drone的DBA只读检查，to
 运行期短窗口关系、按受影响窗口的分页聚合、源片段摘要对账、生产路网关闭四进程的ACK后历史裁剪、GeoJSON落盘导出及固定Topic显式初始化/只读检查已实现。Replay迁移head更新为20261104_rv2_0007，所有运行态需验证共享回执/Replay迁移。普通启动不DDL、不创建Topic；旧数据与旧Topic保留。验证范围、历史隔离清理事故和未完成的现场/故障验收详见[增量轨迹进度](INCREMENTAL_TRAJECTORIES_20261104.md)；完整包按2026.11.04.2验收候选交付，不宣称已达到现场30%FPS目标。
 
 2026-11-05诊断工具：`scripts/run_fps_audit.py`调用真实四进程入口并留存输入/源码清单与进程资源；`scripts/summarize_fps_audit.py`汇总窗口；`utils_local/detection_trace.py`供单进程节点剖析固定检测输入。完整口径见[FPS回归审计](FPS_REGRESSION_AUDIT_20261105.md)。
+
+## 2026-11-06 客户验收工具
+
+- scripts/seed_customer_acceptance.py：本机专用、幂等追加测绘与执法操作场景，并写独立来源CSV；不会清库或改生产配置。
+- scripts/rebuild_egress_points.py：可信本机journal的只读校验及向新目录派生恢复，不发布Kafka事实。
+- test/test_customer_acceptance_regressions.py：方向派生、点块完整性及受控恢复边界。
+
+2026-11-13：utils_local/model_outputs.py提供模型输出投影；console2/src/components/ModelOutputs.jsx显示换道及执法输出；scripts/validate_model_outputs.py验证本机旧身份兼容及新增输出，构造输入在output/model-outputs-20261113/验收数据来源记录.csv独立记录。
+
+2026-11-13：utils_local/trajectory_lanes.py提供独立于路网的稳定轨迹车道带模型，LaneChangeDetectionNode与完整/增量Mission归档共享算法；scripts/validate_trajectory_lane_outputs.py提供有界本机Kafka→PG→Replay→页面验证及独立构造来源记录。

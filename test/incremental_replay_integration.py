@@ -136,6 +136,18 @@ async def main():
             assert report.get("status") == "passed", (
                 "final manifest/aggregation did not converge"
             )
+            from app.services.trajectory_geojson import PostgresTrajectoryGeoJSON
+            export = await PostgresTrajectoryGeoJSON(async_session_maker).export("INT-ISOLATED", "MSN-ISOLATED")
+            try:
+                geojson = json.load(export)
+            finally:
+                export.close()
+            assert geojson["coordinate_system"] == "GCJ02"
+            assert geojson["completeness"] == "complete"
+            assert len(geojson["features"]) == report["segments"]
+            assert all(item["properties"]["mission_id"] == "MSN-ISOLATED" for item in geojson["features"])
+            assert any(item["geometry"] is not None for item in geojson["features"])
+            report["pg_geojson_export_tracks"] = len(geojson["features"])
             # Run a second Mission and stop only its parent while a mature target
             # is active. The parent's graceful control plane must drain all workers.
             stop_env = {

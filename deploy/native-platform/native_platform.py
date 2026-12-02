@@ -127,6 +127,28 @@ def previous_alias(deployment):
     raise ValueError('APP_PATH_OCCUPIED: /app does not belong to this deployment')
 
 
+def inherit_database_cutover(state):
+    previous = state.get('previous_native')
+    if not previous:
+        return
+    old = json.loads((Path(previous) / 'state/site.json').read_text())
+    cutover = old.get('database_cutover')
+    if not cutover:
+        return
+    target = cutover['target']['endpoint']
+    keys = ('DB_HOST', 'DB_PORT', 'DB_NAME', 'DB_SCHEMA', 'DB_USER', 'DB_PASSWORD',
+            'DB_SSLMODE', 'DB_DRIVER', 'DB_TIMESCALE_REQUIRED', 'DB_AUTO_MIGRATE')
+    config = {key: old['environment'][key] for key in keys}
+    if (old['database_service'] is not None
+            or any(config.get(key) != value for key, value in target.items())
+            or config['DB_DRIVER'] != 'psycopg'
+            or config['DB_TIMESCALE_REQUIRED'] != 'false'
+            or config['DB_AUTO_MIGRATE'] != 'false'):
+        raise ValueError('HIGHGO_CUTOVER_CONFIG: previous native configuration differs from its verified target')
+    state['environment'].update(config)
+    state.update(database_service=None, database_cutover=cutover)
+
+
 
 
 def check_owned_writable_path(path, *, owner_required=False):
@@ -224,6 +246,7 @@ def install(deployment):
                        YOLO_CONFIG_DIR=str(STATE / 'ultralytics'), MPLCONFIGDIR=str(STATE / 'matplotlib'))
     environment.update({name: '1' for name in THREAD_VARS})
     environment.update(PIPELINE_EGRESS_ENABLED='true', HISTORY_SAMPLING_ENABLED='true')
+    environment.setdefault('LANE_CHANGE_DETECTION_ENABLED', 'false')
     environment['OMP_PROC_BIND'] = 'false'
     candidates = []
     for network in set(platform['NetworkSettings']['Networks']) & set(console_item['NetworkSettings']['Networks']):
@@ -239,6 +262,7 @@ def install(deployment):
     state.update(environment=environment, mounts=volumes, network=network, bind_address=gateway,
                  database_service='road9' if raw.get('DB_HOST') == 'road9' else None,
                  kafka_bootstrap=raw.get('KAFKA_BOOTSTRAP', ''), previous_native=previous_alias(root))
+    inherit_database_cutover(state)
     check_runtime_permissions(state)
     # Support both source-mounted Console and images with the configuration built in.
     console = json.loads(json.dumps(actual_console))
@@ -282,7 +306,11 @@ def install(deployment):
     native = {k: v for k, v in original.items() if k != 'services'}
     native['services'] = {'console2': console}
     save('docker-original.json', common.literal_compose(original))
-    save('docker-host.json', common.literal_compose(native))
+    host_compose = common.literal_compose(native)
+    if bundled_console:
+        # This flag is resolved from the deployment .env on each start, including with older Compose files.
+        host_compose['services']['console2'].setdefault('environment', {})['MONITORING_STRATEGY_ENABLED'] = '${MONITORING_STRATEGY_ENABLED:-false}'
+    save('docker-host.json', host_compose)
     for name in ('weights', 'test_videos', 'logs'):
         path = ROOT / 'app' / name
         source = Path(volumes['/app/' + name])
@@ -330,10 +358,15 @@ def refresh(state):
 
 def environment(state):
     result = common.env_for(state)
+    if state.get('deployment_root'):
+        rustfs_config = Path(state['deployment_root']) / '.env.rustfs'
+        if rustfs_config.exists():
+            result['RUSTFS_ENV_FILE'] = str(rustfs_config)
     # The shipped ARM64 PyTorch/OpenMP fork handler otherwise narrows workers
     # to CPU0. Disable runtime binding, retaining OS/cgroup/taskset restrictions.
     result['OMP_PROC_BIND'] = 'false'
     result.setdefault('PIPELINE_EGRESS_ENABLED','true')
+    result.setdefault('LANE_CHANGE_DETECTION_ENABLED','false')
     result.setdefault('HISTORY_SAMPLING_ENABLED','true')
     result['TRAFFIC_NATIVE_OWNER'] = str(ROOT)
     result['TRAFFIC_NATIVE_PYTHON'] = str(ROOT / 'bin/python3')
@@ -557,7 +590,7 @@ def restore(state):
     alias_restore(state)
     if state.get('previous_native_running'):
         old_native(state, 'start')
-    elif state.get('previous_platform_running'):
+    elif state.get('previous_platform_running') and not state.get('database_cutover'):
         execute(compose(state, 'docker-original.json', 'up', '-d', '--no-deps', '--pull', 'never', 'platform'))
     if state.get('previous_console_running', True):
         execute(compose(state, 'docker-original.json', 'up', '-d', '--no-deps', '--pull', 'never', 'console2'))

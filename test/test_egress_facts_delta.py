@@ -114,6 +114,19 @@ def test_delta_round_trip_matches_full_snapshot_every_frame():
         _assert_same_facts(facts, rebuilt, dropped=_DELTA_DROP_FIELDS)
 
 
+def test_static_map_is_consumed_before_four_worker_transport():
+    frame = _frame([1], 1, mature=[1])
+    frame.runtime_map_bundle = {"lanes": [{"geometry_enu_m": [1, 2]}]}
+    frame.map_version_id = "map-version-1"
+    frame.active_tracks[1].matched_lane_key = "lane-1"
+    display, facts = freeze_egress_views(frame)
+    assert frame.runtime_map_bundle["lanes"]
+    for view in (display, facts):
+        assert view.runtime_map_bundle is None
+        assert view.map_version_id == frame.map_version_id
+    assert facts.active_tracks[1].matched_lane_key == "lane-1"
+
+
 def test_static_block_is_sent_only_on_change():
     cache: dict = {}
     _, facts = _facts(_frame([1, 2], 1))

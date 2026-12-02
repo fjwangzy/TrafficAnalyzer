@@ -2,6 +2,7 @@ import json
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from types import SimpleNamespace
+from unittest.mock import AsyncMock, Mock
 
 import pytest
 
@@ -9,11 +10,47 @@ from app.models.mission import TelemetrySourceRecord, VideoSourceRecord
 from app.schemas.mission import MissionCreate
 from app.services.mission_orchestrator import (
     MissionOrchestrator,
+    MissionError,
     SourceValidator,
     _runtime_missing_grace_expired,
     resolve_tracking_profile,
     schedule_occurrences,
 )
+from app.services.recording_source import file_identity
+
+
+@pytest.mark.asyncio
+async def test_rerun_retires_only_verified_history(tmp_path, monkeypatch):
+    path = tmp_path / "video.mp4"
+    path.write_bytes(b"recording identity fixture")
+    recording = {"video": file_identity(path)}
+    verified = SimpleNamespace(id="verified", status="completed", actual_start_at=None,
+                               scheduled_start_at=None, actual_end_at=None,
+                               recording_sha256=recording["video"]["sha256"])
+    unknown = SimpleNamespace(id="unknown", context_snapshot={})
+    session = Mock()
+    session.get_bind.return_value.dialect.name = "sqlite"
+    session.scalars = AsyncMock(side_effect=[
+        Mock(all=lambda: [verified]), Mock(all=lambda: [unknown]),
+        Mock(all=lambda: [verified]), Mock(all=lambda: [unknown]),
+    ])
+    session.flush = AsyncMock()
+    mission = SimpleNamespace(video_source_id="video", created_by=1, context_snapshot={})
+    orchestrator = MissionOrchestrator(None, None, None)
+    monkeypatch.setattr(orchestrator, "_runtime_params", AsyncMock(return_value={}))
+    retire = AsyncMock()
+    monkeypatch.setattr("app.services.mission_orchestrator.retire_result", retire)
+    with pytest.raises(MissionError) as prompt:
+        await orchestrator._reserve_recording(session, mission, recording, {})
+    assert prompt.value.code == "recording_confirmation_required"
+    assert prompt.value.context["previous_mission_ids"] == ["verified"]
+    assert prompt.value.context["unverified_history_count"] == 1
+    retire.assert_not_awaited()
+    await orchestrator._reserve_recording(
+        session, mission, recording, {}, prompt.value.context["confirmation_token"]
+    )
+    retire.assert_awaited_once_with(session, verified)
+    assert mission.context_snapshot["recording_history_unverified_ids"] == ["unknown"]
 
 
 def test_once_schedule_preserves_exact_utc_window():
@@ -156,6 +193,7 @@ async def test_mission_pipeline_reports_four_runtime_capabilities_independently(
         scheduled_end_at=None,
         actual_start_at=None,
         actual_end_at=None,
+        superseded_at=None,
         status="running",
         reason_code=None,
         error_message=None,
@@ -311,7 +349,17 @@ async def test_manual_mission_runtime_params_allow_detection_without_road_contex
         id="mission-1", drone_id="drone-1", inter_id="INT-1",
         road_data_version="unverified", video_source_id=video.id,
         telemetry_source_id=telemetry.id,
-        context_snapshot={"quality_status": "unverified", "frame_stride": 7},
+        context_snapshot={
+            "quality_status": "unverified", "frame_stride": 7,
+            "recording": {
+                "video": {"path": video.location},
+                "telemetry": {"path": telemetry.location},
+                "telemetry_source": "srt",
+                "telemetry_time_offset_sec": 0.0,
+                "telemetry_sync_tolerance_sec": 0.5,
+                "telemetry_camera_lens_policy": "standard_wide_1x",
+            },
+        },
     )
 
     params = await orchestrator._runtime_params(Session(), mission)

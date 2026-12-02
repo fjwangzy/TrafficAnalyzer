@@ -1,12 +1,5 @@
 #!/usr/bin/env python3
-"""管道集成测试：使用离线遥测文件验证交通态势感知全链路输出。
-
-用法（Docker内运行）：
-  python3 test/test_pipeline_inter_xqh.py
-
-或直接：
-  docker run --rm -v $(pwd):/app -w /app traffic_analyzer python3 test/test_pipeline_inter_xqh.py
-"""
+"""原生Mac/MPS管道回归：.venv-mps/bin/python test/test_pipeline_inter_xqh.py。"""
 
 import os
 import sys
@@ -518,15 +511,24 @@ def main():
     if vr.telemetry_subscriber:
         vr.telemetry_subscriber.stop()
 
-    # ── Phase 6: 完整管道单进程测试（前100帧） ──
+    # ── Phase 6: 完整管道单进程测试（前600帧） ──
     print("\n" + "="*60)
-    print("Phase 6: 完整管道单进程测试（前100帧，含检测+跟踪）")
+    print("Phase 6: 完整管道单进程测试（前600帧，含检测+跟踪）")
     print("="*60)
 
     try:
-        from nodes.DetectionTrackingNodes import DetectionTrackingNodes
-        detection_node = DetectionTrackingNodes(config)
-        results.check("DetectionTrackingNodes初始化", True)
+        from nodes.DetectionNode import DetectionNode
+        from nodes.ImageMotionEstimationNode import ImageMotionEstimationNode
+        from nodes.GroundTrajectoryTrackerNode import GroundTrajectoryTrackerNode
+        from nodes.FlightGeoReferenceNode import FlightGeoReferenceNode
+        from nodes.PostTrackingWorldProjectionNode import PostTrackingWorldProjectionNode
+        config["detection_node"]["device"] = "mps"
+        detection_node = DetectionNode(config)
+        image_motion = ImageMotionEstimationNode(config)
+        image_tracker = GroundTrajectoryTrackerNode(config)
+        geo_reference = FlightGeoReferenceNode(config)
+        world_projection = PostTrackingWorldProjectionNode(config)
+        results.check("原生图像跟踪与世界投影节点初始化", True)
 
         # 重新创建所有节点（重置状态）
         homography_node = HomographyCalibrationNode(config)
@@ -544,7 +546,7 @@ def main():
         results.check("ConflictDetectionNode启用", conflict_node.enabled is True)
 
         vr2 = VideoReader(config["video_reader"], config["telemetry"])
-        max_frames = 100
+        max_frames = 600
         frame_count2 = 0
         detection_count = 0
         tracking_count = 0
@@ -566,6 +568,8 @@ def main():
 
             # Detection + Tracking
             fe = detection_node.process(fe)
+            fe = image_motion.process(fe)
+            fe = image_tracker.process(fe)
             if fe.tracked_xyxy and len(fe.tracked_xyxy) > 0:
                 detection_count += 1
                 tracking_count += len(fe.tracked_xyxy)
@@ -582,6 +586,9 @@ def main():
             fe = motion_comp_node.process(fe)
             if fe.drone_displacement_m is not None:
                 motion_comp_count += 1
+
+            fe = geo_reference.process(fe)
+            fe = world_projection.process(fe)
 
             # Tracker Info Update
             fe = tracker_node.process(fe)
@@ -669,7 +676,7 @@ def main():
             results.check("direction_stats输出", True,
                           f"keys={list(fe.direction_stats.keys())}")
         else:
-            results.warn("direction_stats为空（前100帧轨迹可能还不够长）")
+            results.warn("direction_stats为空（当前窗口无合格方向事实，保持未评估）")
 
     except Exception as e:
         import traceback

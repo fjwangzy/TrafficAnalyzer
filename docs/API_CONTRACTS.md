@@ -2,6 +2,16 @@
 
 # API_CONTRACTS.md — TrafficAnalyzer API 契约
 
+## 2026-12-01 任务轨迹GeoJSON下载
+
+新增鉴权GET /api/v1/trajectories/{intersection_id}/export.geojson，必填mission_id，可选dataset=replay_v2|canonical（默认replay_v2）。严格绑定路口/任务，不混库或回退旧文件。返回GCJ02 FeatureCollection附件及任务状态/完整性，源数据为PG已提交点；运行中任务仅导出已入库片段。坐标缺口产生MultiLineString分段，无连续有效线段时geometry=null。Replay V2保留源/保留点数说明，不重算统计。该接口导出完整单任务，不受前端当前回放窗口筛选影响。详见PG_GEOJSON_EXPORT_20261201.md。
+
+## 2026-12-01 可选分析执行诊断
+
+既有统计data增加可选analytics_schedule、analysis_freshness、motion_policy和lane_change_diagnostics。调度字段含处理帧序号、配置间隔、实际执行与强制刷新计数、需刷新的关联ID；skipped_by_schedule不表示无冲突。有效在线速度可带speed_computed_at（源时间秒）与speed_is_current；无有效测量不伪造时间戳。
+
+auto_hover_off的视觉诊断为skipped_verified_hover，geo_reference_quality.quality_basis为telemetry_pose，表示使用已确认遥测及当前有效投影，不等于视觉核验通过。归档sampling可带lane_change_detection_enabled，明确区分关闭与未检测到事件。新Mission的analysis_features冻结换道开关、运动策略和间隔；旧任务字段缺失沿用旧策略，重试仍复用原消息身份/字节。Topic、msg_type及数据库结构不变。
+
 ## 2026-11-03 event-faithful/v2及四进程内部协议
 
 既有uav_* Topic、msg_type与信封身份/内容哈希门禁保持。新Replay V2轨迹sampling.algorithm_version=event-faithful/v2，包含固化的时空误差/心跳/事件窗口、geometry_compacted与full_sequence_summary。摘要携带与封存Mission.started_at相同的固定UTC时基、原始/世界/有效速度点数、绝对UTC五分钟桶的0.001km/h精确频数/count/sum；v2缺少、矛盾或时基不匹配不得退回稀疏点重算。旧v1按原语义读取，不批量回填。
@@ -1349,6 +1359,7 @@ seam 拉起 `main_optimized.py`。开发和生产都使用同操作系统的本�
 | GET/PATCH | `/api/v1/drones/{id}` | 查询/按 revision 更新无人机档案 |
 | GET/POST | `/api/v1/drones/{id}/sources` | 查询/创建脱敏 SourceProfile |
 | GET | `/api/v1/sources` | 查询授权范围内全部 SourceProfile |
+| POST | `/api/v1/sources/scan` | 管理员扫描配置的视频目录，自动登记 MP4 并匹配现有路口，无请求体 |
 | GET | `/api/v1/sources/{profile_id}/results` | 汇总该来源关联的 Mission、态势/轨迹/冲突计数、测绘批次、关键帧、场景/车道标注、报告和 Console2 深链 |
 | PATCH/POST | `/api/v1/drones/{id}/sources/{profile_id}` | 更新或校验成对数据源 |
 | GET | `/api/v1/drones/{id}/trajectory` | 无人机飞行轨迹 |
@@ -1362,6 +1373,14 @@ seam 拉起 `main_optimized.py`。开发和生产都使用同操作系统的本�
 | GET/POST | `/api/v1/missions` | 查询执行记录/创建手动兼容 Mission |
 | GET | `/api/v1/missions/{id}` | Mission 详情及 Pipeline 独立状态 |
 | POST | `/api/v1/missions/{id}/{stop|retry}` | 停止或创建重试 Mission |
+
+#### `POST /api/v1/sources/scan`
+
+只扫描 Platform 已配置的 `UAV_LOCAL_ASSET_ROOTS`。成功响应包含 `scanned`、`registered`、`updated`、
+`unchanged`、`pending` 和 `items`。`pending` 是扫描后仍需处理的来源数，与新增或更新计数可重叠。
+`items` 展示新增、更新和仍待处理的来源，字段为 `file_name`、`profile_id`、`inter_id`、`intersection_name`、
+`action`（`registered`、`updated` 或 `pending`）及可空的 `reason_code`。响应只展示文件名，不返回完整服务器路径。
+无可读取的配置目录时返回 `503/source_scan_unavailable`。按规范化视频路径跳过已登记记录。自动登记的待处理来源可原地补齐。
 
 #### `POST /api/v1/missions`（持久化入口）
 
@@ -1813,3 +1832,49 @@ REST/Kafka/WebSocket及Doris只读契约不变，本机road9默认不变。
 ## 2026-11-04 增量轨迹后续工程验证
 
 运行期短窗口关系、按受影响窗口的分页聚合、源片段摘要对账、生产路网关闭四进程的ACK后历史裁剪、GeoJSON落盘导出及固定Topic显式初始化/只读检查已实现。Replay迁移head更新为20261104_rv2_0007，所有运行态需验证共享回执/Replay迁移。普通启动不DDL、不创建Topic；旧数据与旧Topic保留。验证范围、历史隔离清理事故和未完成的现场/故障验收详见[增量轨迹进度](INCREMENTAL_TRAJECTORIES_20261104.md)；完整包按2026.11.04.2验收候选交付，不宣称已达到现场30%FPS目标。
+
+## 2026-11-06 本机客户验收补齐
+
+- 结束片段在完整ENU序列上派生 `maneuvers.kind=lane_change`，复用既有track_complete、时段行为字段与Replay表；evidence携带左右方向、横移量、峰值源时间/帧及ENU/GCJ位置，质量保持unverified。采样使用既有事件前后5秒窗口，不新增Topic或DDL。
+- 新测绘报告payload增量包含`annotations`与`revision_history`不可变快照，旧报告不改写；新PDF可通过`SURVEY_REPORT_FONT_PATH`指定可嵌入TrueType字体，本机可用Arial Unicode字体时嵌入子集。
+- 执法规则的max_speed_kmh/min_dwell_sec在提供时必须为有限正数；执法分类默认0.8门槛，缺失/非法/低置信为unknown。证据通过现有带Bearer鉴权的survey-evidence客户端读取，再生成本地blob预览；不采用无Authorization的新标签URL。
+- 本机客户场景允许构造输入，数据库保留validation_fixture和真实素材谱系，来源及使用边界另见独立CSV；页面保持正常业务名称与真实质量/投递状态。
+
+## 2026-11-13 验收模型输出补齐
+
+换道输出新增 `direction/from_lane/to_lane/lane_match_quality/lane_match_reason`。在线检测保持轨迹形态判定，当前帧路网匹配完成后仅补充可信车道观测；归档在完整序列逐点质量上确定前后车道，字段进入maneuvers.evidence，既有Replay API完整返回。源时间按毫秒容忍取边界，缺观测/匹配失败保留null，不用当前车道回填两个端点。
+
+执法事实/API新增 `position`（coordinate_system、coordinates、source_timestamp_sec、location_name）、`trajectory`（coordinate_system、points、truncated）和 `alert_level=info/warning/critical`。坐标需有限且二维；事件轨迹快照至多128点，保留缺口及源时间，截断明确标识。原始完整轨迹归档不受影响。告警等级由候选规则definition.alert_level覆盖，默认使用enforcement_detection.default_alert_level=warning，仅表示技术预警等级。
+
+`platform_linkage`由服务端根据实际delivery_status及来源/平台事件ID投影；外部平台/回执尚无接入时返回null与阻断原因，不接受客户端自称delivered的联动信息。新字段复用AiEvent.payload JSON，不迁移数据库、不改Topic。缺少新字段的旧API请求保持旧身份哈希，历史记录显式返回空值而不伪造位置、轨迹、等级或联动成功。
+
+## 2026-11-13 用户授权轨迹推断车道
+
+默认trajectory_lane_inference.enabled=true，换道的from_lane/to_lane来自稳定轨迹车道带，不依赖ROAD_FEATURES_ENABLED、Runtime Road Map Bundle或已有车道标注；不再把缺少地图作为这两个输出的必需阻断项。新增lane_source=trajectory_inference、lane_match_quality=inferred、lane_inference_confidence、lane_inference（坐标系/参考系/前后车道中心和支持轨迹数）、lane_model_id/version/revision。编号为模型内局部TL-*编号，按lane_model_id解释，不写入正式matched_lane_key/Link。
+
+在线与归档均在原始计算轨迹上拟合换道前后稳定片段、聚合同向邻近车道带，再生成事件保真回放几何。ENU与悬停像素分开建模，像素按飞行参考段隔离；巡航像素不推断车道。质量不足、模型容量达到上限等情形保留原因，不强行补号。新字段继续使用maneuvers.evidence及既有Topic/表；关闭推断开关可沿用已有可信匹配输出。
+
+置信评分基于稳定片段拟合残差与不同轨迹身份支持，供技术复核，不新增正式准确率结论。页面显示推断来源、前后车道、左右方向、置信评分与支持轨迹数。平台联动信息仍由实际平台状态生成，车道推断不能替代外部平台接入或回执。
+
+## 2026-11-19 轨迹研判方向菜单换道筛选
+
+方向菜单新增“换道”，映射到既有Replay API的behavior=lane_change，不传turn_behavior=lane_change。方向与行为菜单同步该筛选；从换道切换直行/左转/右转/掉头/全部方向时清除换道行为限定，选择方向时清除旧轨迹及流向聚焦，避免残留条件误筛。URL继续使用规范behavior参数，刷新可恢复。
+
+## 2026-11-19 回放固定起点与侧栏聚焦
+
+`GET /api/v1/trajectories/{intersection_id}/replay`新增可选`window_start_sec`，表示同一任务相对时钟的绝对窗口起点；提供时优先于`cursor_sec-window_sec`计算起点，必须有限且满足`0 <= window_start_sec <= cursor_sec`，否则422。任务时长仍约束实际终点；响应`cursor.window_start_ms/window_end_ms`返回实际边界。未提供时沿用原窗口计算，`window_sec`仍为(0,300]秒；`max_points`默认5000、上限20000及原分页/限量提示不变，无DDL或旧归档改写。
+
+Console播放仅递增终点，保留手动选定起点；到任务末尾后重播从该起点后的最小时间步开始。窗口跨度超过300秒时使用`window_start_sec`表达固定起点，查询仍受点数预算约束。
+
+侧栏流向/原始分类/代表轨迹只在当前查询结果上聚焦与高亮，保留其他选项、统计及背景轨迹；点选不发送`movement_key/track_id/yolo_class_id`筛选，也不触发新的回放查询。URL的`movement_key/track_id/focus_yolo_class_id`保存互斥的页面聚焦状态，顶部`yolo_class_id`等参数仍表示查询筛选；后端原有筛选参数继续支持其他调用方。选中对象不在当前时间片时不拿其他轨迹冒充详情。
+
+### 事件关键帧归档
+
+启用 RustFS 后，证据内容接口以 `X-Evidence-Archive-Status` 区分 `local`、`pending` 和 `archived`，并分别返回完整性状态与 SHA-256。事件详情及回放冲突、执法证据中的归档项包含对应状态。详见 [事件关键帧归档](EVENT_KEYFRAMES_RUSTFS_20261202.md)。
+
+
+## 2026-12-02 离线检测结果与拍摄时钟
+
+离线 `POST /missions`、`POST /missions/{id}/retry` 和 `POST /pipelines` 首次重复请求返回 409，`detail.code=recording_confirmation_required`。响应含 `confirmation_token`、上次 Mission 的编号、状态和启停时间。按原参数带凭据再次提交，后端校验视频、上次任务和操作人。运行中的同一视频返回已有任务。身份待核实返回 `recording_history_unverified`。离线 `occurred_at` 为拍摄时刻，`produced_at` 为发送时刻，Replay V2 使用拍摄起点加 `offset_ms`。
+
+详见 [运行与验收记录](OFFLINE_RECORDING_RESULTS_20261202.md)。

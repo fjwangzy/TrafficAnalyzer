@@ -8,6 +8,10 @@ PLATFORM_INSTANCE="${PLATFORM_INSTANCE:-live}"
 APP_RUNTIME_PROFILE="${APP_RUNTIME_PROFILE:-replay_v2}"
 PLATFORM_PORT="${PLATFORM_PORT:-8000}"
 DEFAULT_SURVEY_STORAGE_DIR="$PROJECT_ROOT/.runtime/survey"
+DEFAULT_RUSTFS_ENV_FILE=""
+if [[ -f "$PROJECT_ROOT/.runtime/rustfs.local.env" ]]; then
+  DEFAULT_RUSTFS_ENV_FILE="$PROJECT_ROOT/.runtime/rustfs.local.env"
+fi
 if [[ ! "$PLATFORM_INSTANCE" =~ ^[A-Za-z0-9_-]+$ ]]; then
   echo "PLATFORM_INSTANCE contains unsupported characters." >&2
   exit 2
@@ -71,6 +75,31 @@ assert_single_platform() {
   fi
 }
 
+launch_platform_agent() (
+  # A submitted job runs at utility QoS, inherited by each native MPS worker.
+  # Load a session-only interactive agent for the live video workload.
+  local job_dir plist
+  job_dir="$(mktemp -d "$RUNTIME_DIR/job.XXXXXX")"
+  plist="$job_dir/$LAUNCHD_LABEL.plist"
+  trap 'rm -f "$plist"; rmdir "$job_dir"' EXIT
+  "$MPS_PYTHON" - "$plist" "$LAUNCHD_LABEL" "$LOG_FILE" "$@" <<'PY'
+import plistlib
+import sys
+
+path, label, log, *command = sys.argv[1:]
+with open(path, "wb") as file:
+    plistlib.dump({
+        "Label": label,
+        "ProgramArguments": command,
+        "ProcessType": "Interactive",
+        "RunAtLoad": True,
+        "StandardOutPath": log,
+        "StandardErrorPath": log,
+    }, file)
+PY
+  launchctl bootstrap "gui/${UID}" "$plist"
+)
+
 start_platform() {
   require_native_mps
   mkdir -p "$RUNTIME_DIR"
@@ -92,11 +121,7 @@ start_platform() {
   umask 077
   rm -f "$LOG_FILE"
   launchctl remove "$LAUNCHD_LABEL" >/dev/null 2>&1 || true
-  launchctl submit \
-    -l "$LAUNCHD_LABEL" \
-    -o "$LOG_FILE" \
-    -e "$LOG_FILE" \
-    -- /usr/bin/env \
+  launch_platform_agent /usr/bin/env \
     DEBUG="${DEBUG:-false}" \
     DEPLOYMENT_MODE=local \
     APP_RUNTIME_PROFILE="$APP_RUNTIME_PROFILE" \
@@ -109,13 +134,20 @@ start_platform() {
     DB_NAME="${DB_NAME:-road9}" \
     KAFKA_BOOTSTRAP="${KAFKA_BOOTSTRAP:-127.0.0.1:9092}" \
     KAFKA_CONSUMER_GROUP="${KAFKA_CONSUMER_GROUP:-uav-platform-local}" \
+    RUSTFS_ENV_FILE="${RUSTFS_ENV_FILE-$DEFAULT_RUSTFS_ENV_FILE}" \
     SURVEY_STORAGE_DIR="$LOCAL_SURVEY_STORAGE_DIR" \
     PIPELINE_PROJECT_ROOT="$PROJECT_ROOT" \
     PIPELINE_PYTHON="$MPS_PYTHON" \
     PIPELINE_DEVICE=mps \
+    REPLAY_V2_APPEARANCE_DEVICE="${REPLAY_V2_APPEARANCE_DEVICE:-mps}" \
+    REPLAY_V2_APPEARANCE_BATCH_SIZE="${REPLAY_V2_APPEARANCE_BATCH_SIZE:-4}" \
     PIPELINE_IMGSZ="${PIPELINE_IMGSZ:-960}" \
     PIPELINE_FRAME_STRIDE="${PIPELINE_FRAME_STRIDE:-3}" \
-    PIPELINE_EGRESS_ENABLED="${PIPELINE_EGRESS_ENABLED:-false}" \
+    PIPELINE_EGRESS_ENABLED="${PIPELINE_EGRESS_ENABLED:-true}" \
+    HISTORY_SAMPLING_ENABLED="${HISTORY_SAMPLING_ENABLED:-${PIPELINE_EGRESS_ENABLED:-true}}" \
+    ROAD_DETECTION_ENABLED="${ROAD_DETECTION_ENABLED:-false}" \
+    ENFORCEMENT_DETECTION_ENABLED="${ENFORCEMENT_DETECTION_ENABLED:-false}" \
+    LANE_CHANGE_DETECTION_ENABLED="${LANE_CHANGE_DETECTION_ENABLED:-false}" \
     ROAD_FEATURES_ENABLED="${ROAD_FEATURES_ENABLED:-true}" \
     PIPELINE_CAMERA_ID_START="$PIPELINE_CAMERA_ID_START" \
     PYTORCH_ENABLE_MPS_FALLBACK=1 \

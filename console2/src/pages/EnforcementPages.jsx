@@ -1,9 +1,10 @@
 import { useEffect, useMemo, useState } from 'react'
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query'
 import { useLocation, useNavigate } from 'react-router-dom'
-import { Check, Crosshair, Funnel, Gauge, MapPin, PencilSimple, Plus, ShieldCheck, Truck, Warning, X } from '@phosphor-icons/react'
+import { Check, Crosshair, Funnel, Gauge, MapPin, PaperPlaneTilt, PencilSimple, Plus, ShieldCheck, Truck, Warning, X } from '@phosphor-icons/react'
 import { AppShell } from '../components/AppShell'
 import { DataTable, DetailDrawer, FilterBar, InfoRow, KpiCard, PageHeader, Panel, QualityNotice, Segmented, StatusBadge } from '../components/Common'
+import { EnforcementOutput, enforcementOutputColumns } from '../components/ModelOutputs'
 import { useAuth } from '../auth/AuthContext'
 import { apiErrorMessage, platformApi } from '../lib/api'
 
@@ -20,6 +21,24 @@ const zoneLabels = {
 function displayTime(value) {
   if (!value) return '—'
   return new Intl.DateTimeFormat('zh-CN', { timeZone: 'Asia/Shanghai', dateStyle: 'short', timeStyle: 'medium' }).format(new Date(value))
+}
+
+function ClueEvidence({ item }) {
+  const [opened, setOpened] = useState(0)
+  const [url, setUrl] = useState('')
+  const [error, setError] = useState('')
+  useEffect(() => {
+    if (!opened) return undefined
+    let disposed = false
+    let objectUrl = ''
+    platformApi.surveyEvidence(item.id).then((blob) => {
+      if (disposed) return
+      objectUrl = URL.createObjectURL(blob)
+      setUrl(objectUrl)
+    }).catch((reason) => { if (!disposed) setError(apiErrorMessage(reason)) })
+    return () => { disposed = true; if (objectUrl) URL.revokeObjectURL(objectUrl) }
+  }, [opened, item.id])
+  return <div><div className='info-row'><span>{item.kind} · {item.media_type}</span><strong title={item.sha256}>{item.sha256.slice(0, 16)}… · {item.size_bytes} B</strong><button className='secondary-button' disabled={opened && !error} onClick={() => { setError(''); setOpened((value) => value + 1) }}>打开证据</button></div>{error && <QualityNotice tone='danger' title='证据读取失败'>{error}</QualityNotice>}{opened > 0 && !url && !error && <span>正在读取证据…</span>}{url && (item.media_type.startsWith('image/') ? <img src={url} alt='线索证据画面' style={{ width: '100%', maxHeight: 420, objectFit: 'contain' }} /> : <a href={url} target='_blank' rel='noreferrer'>查看原始材料</a>)}</div>
 }
 
 function EnforcementTabs() {
@@ -44,6 +63,8 @@ export function EnforcementEventsPage() {
   const [typeFilter, setTypeFilter] = useState('all')
   const [query, setQuery] = useState('')
   const [actionError, setActionError] = useState('')
+  const [reviewReason, setReviewReason] = useState('')
+  const [showLinkageNotice, setShowLinkageNotice] = useState(false)
   const cluesQuery = useQuery({ queryKey: ['i4-enforcement-clues'], queryFn: () => platformApi.enforcementClues(), refetchInterval: 30_000 })
   const detailQuery = useQuery({ queryKey: ['i4-enforcement-clue', selectedId], queryFn: () => platformApi.enforcementClue(selectedId), enabled: Boolean(selectedId) })
   const clues = cluesQuery.data || []
@@ -56,6 +77,8 @@ export function EnforcementEventsPage() {
   const openClue = (item) => {
     const id = item?.id || null
     setSelectedId(id)
+    setReviewReason('')
+    setShowLinkageNotice(false)
     const params = new URLSearchParams(location.search)
     if (id) params.set('event_id', id)
     else params.delete('event_id')
@@ -71,7 +94,7 @@ export function EnforcementEventsPage() {
   })
   const review = (status) => reviewMutation.mutate({
     status,
-    reason: status === 'reviewed_confirmed' ? 'Console2 AI 技术事实确认；不构成违法认定' : 'Console2 AI 技术事实驳回',
+    reason: reviewReason.trim(),
   })
   const truckCount = clues.filter((item) => item.clue_type === 'truck_restriction').length
   const speedCount = clues.filter((item) => item.clue_type === 'speed_observation').length
@@ -86,13 +109,60 @@ export function EnforcementEventsPage() {
     <FilterBar result={`${rows.length} 起线索`} onReset={() => { setFilter('all'); setTypeFilter('all'); setQuery('') }}><Segmented label='复核状态' value={filter} onChange={setFilter} options={[{ value: 'all', label: '全部' }, { value: 'pending', label: '待复核' }, { value: 'reviewed_confirmed', label: 'AI 已确认' }, { value: 'reviewed_rejected', label: 'AI 已驳回' }]} /><label>线索类型<select aria-label='线索类型' value={typeFilter} onChange={(event) => setTypeFilter(event.target.value)}><option value='all'>全部类型</option>{Object.entries(clueLabels).map(([value, label]) => <option key={value} value={value}>{label}</option>)}</select></label><label className='search-field'><Funnel size={15} /><input aria-label='线索搜索' value={query} onChange={(event) => setQuery(event.target.value)} placeholder='线索 / source / track' /></label></FilterBar>
     {loading && <QualityNotice tone='info' title='正在加载'>正在读取 AI 线索与复核记录。</QualityNotice>}
     {error && <QualityNotice tone='danger' title='执法线索不可用'>{apiErrorMessage(error)}</QualityNotice>}
-    {!loading && !error && <Panel title='AI 执法线索' subtitle='车辆类别严格为 truck / non_truck / unknown'><DataTable rows={rows.map((item) => ({ ...item, type_label: clueLabels[item.clue_type] || item.clue_type, speed_label: item.video_speed_kmh == null ? '—' : `${item.video_speed_kmh.toFixed(1)} km/h`, radar_label: item.radar_speed_kmh == null ? '无雷达观测' : `${item.radar_speed_kmh.toFixed(1)} km/h`, time_label: displayTime(item.occurred_at) }))} onRowClick={openClue} empty='当前没有 AI 执法线索' columns={[{ key: 'review_status', label: 'AI 复核', render: (value) => <StatusBadge value={value} /> }, { key: 'id', label: '线索 ID' }, { key: 'type_label', label: '类型' }, { key: 'vehicle_class', label: '车辆类别' }, { key: 'track_id', label: 'Track' }, { key: 'speed_label', label: '视频速度' }, { key: 'radar_label', label: '雷达速度' }, { key: 'evidence_integrity_status', label: '证据', render: (value) => <StatusBadge value={value} /> }, { key: 'delivery_status', label: '投递', render: (value) => <StatusBadge value={value} /> }, { key: 'time_label', label: '业务时间' }]} /></Panel>}
-    {selectedClue && <DetailDrawer wide title={clueLabels[selectedClue.clue_type] || selectedClue.clue_type} subtitle={selectedClue.id} onClose={() => openClue(null)} footer={<>{platformRole !== 'admin' && <span className='muted'>只读角色不可复核</span>}<button disabled={platformRole !== 'admin' || reviewMutation.isPending} className='danger-button' onClick={() => review('reviewed_rejected')}><X size={15} /> 驳回 AI 线索</button><button disabled={platformRole !== 'admin' || reviewMutation.isPending} className='primary-button' onClick={() => review('reviewed_confirmed')}><Check size={15} /> 确认 AI 线索</button></>}>
+    {!loading && !error && <Panel title='AI 执法线索' subtitle='选择线索可查看逐点坐标与平台联动详情'>
+      <DataTable
+        rows={rows.map((item) => ({
+          ...item,
+          type_label: clueLabels[item.clue_type] || item.clue_type,
+          speed_label: item.video_speed_kmh == null ? '—' : `${item.video_speed_kmh.toFixed(1)} km/h`,
+          radar_label: item.radar_speed_kmh == null ? '无雷达观测' : `${item.radar_speed_kmh.toFixed(1)} km/h`,
+          time_label: displayTime(item.occurred_at),
+        }))}
+        onRowClick={openClue}
+        empty='当前没有 AI 执法线索'
+        columns={[
+          { key: 'review_status', label: 'AI 复核', render: (value) => <StatusBadge value={value} /> },
+          { key: 'id', label: '线索 ID' },
+          { key: 'type_label', label: '类型' },
+          ...enforcementOutputColumns,
+          { key: 'vehicle_class', label: '车辆类别' },
+          { key: 'track_id', label: 'Track' },
+          { key: 'speed_label', label: '视频速度' },
+          { key: 'radar_label', label: '雷达速度' },
+          { key: 'evidence_integrity_status', label: '证据', render: (value) => <StatusBadge value={value} /> },
+          { key: 'time_label', label: '业务时间' },
+        ]}
+      />
+    </Panel>}
+    {selectedClue && <DetailDrawer
+      wide
+      title={clueLabels[selectedClue.clue_type] || selectedClue.clue_type}
+      subtitle={selectedClue.id}
+      onClose={() => openClue(null)}
+      footer={<div className='enforcement-drawer-actions'>
+        {showLinkageNotice && <p className='enforcement-linkage-notice' role='status'>
+          {selectedClue.platform_linkage?.reason || '联动平台尚未开放提交'}
+        </p>}
+        {platformRole !== 'admin' && <span className='muted'>只读角色不可复核或提交</span>}
+        <button type='button' className='secondary-button' disabled={platformRole !== 'admin'} onClick={() => setShowLinkageNotice(true)}>
+          <PaperPlaneTilt size={15} /> 提交联动平台
+        </button>
+        <button disabled={platformRole !== 'admin' || reviewMutation.isPending || !reviewReason.trim()} className='danger-button' onClick={() => review('reviewed_rejected')}>
+          <X size={15} /> 驳回 AI 线索
+        </button>
+        <button disabled={platformRole !== 'admin' || reviewMutation.isPending || !reviewReason.trim()} className='primary-button' onClick={() => review('reviewed_confirmed')}>
+          <Check size={15} /> 确认 AI 线索
+        </button>
+      </div>}
+    >
+      <EnforcementOutput key={selectedClue.id} clue={selectedClue} />
+      <label style={{ display: 'flex', flexDirection: 'column', gap: 8, flexShrink: 0 }}>复核原因<textarea rows={3} style={{ minHeight: 72, width: '100%' }} aria-label='复核原因' value={reviewReason} onChange={(event) => setReviewReason(event.target.value)} /></label>
       {actionError && <QualityNotice tone='danger' title='复核未保存'>{actionError}</QualityNotice>}
+      {detailQuery.error && <QualityNotice tone='danger' title='证据清单读取失败'>{apiErrorMessage(detailQuery.error)}</QualityNotice>}
       {detailQuery.isLoading && <QualityNotice tone='info' title='正在恢复证据'>正在读取证据清单与不可变引用。</QualityNotice>}
       <div className='event-primary-metrics'><div><span>视频速度</span><strong>{selectedClue.video_speed_kmh == null ? '—' : `${selectedClue.video_speed_kmh.toFixed(1)} km/h`}</strong></div><div><span>雷达速度</span><strong>{selectedClue.radar_speed_kmh == null ? '无观测' : `${selectedClue.radar_speed_kmh.toFixed(1)} km/h`}</strong></div><div><span>分类</span><strong>{selectedClue.vehicle_class}</strong></div><div><span>置信度</span><strong>{selectedClue.class_confidence == null ? '—' : `${(selectedClue.class_confidence * 100).toFixed(1)}%`}</strong></div></div>
       <div className='detail-two-col'><Panel title='规则事实'><InfoRow label='围栏' value={selectedClue.zone_id || '未绑定'} /><InfoRow label='围栏版本' value={selectedClue.zone_version || '未冻结'} /><InfoRow label='候选规则' value={selectedClue.rule_id || '未绑定'} /><InfoRow label='规则版本' value={selectedClue.rule_version || '未冻结'} /><InfoRow label='Track' value={selectedClue.track_id} /></Panel><Panel title='证据与质量'><InfoRow label='证据完整性' value={selectedClue.evidence_integrity_status} badge={selectedClue.evidence_integrity_status} /><InfoRow label='证据项' value={`${selectedClue.evidence_count || 0} 项`} /><InfoRow label='质量状态' value={selectedClue.quality_status} badge={selectedClue.quality_status} /><InfoRow label='投递状态' value={selectedClue.delivery_status} badge={selectedClue.delivery_status} /><InfoRow label='复核 revision' value={`r${selectedClue.review_revision}`} /></Panel></div>
-      <Panel title='不可变证据引用' subtitle='只展示对象引用和 SHA-256，不把通用夜景图冒充原始证据'>{selectedClue.evidence?.length ? selectedClue.evidence.map((item) => <div className='info-row' key={item.id}><span>{item.kind} · {item.media_type}</span><strong title={item.sha256}>{item.sha256.slice(0, 16)}… · {item.size_bytes} B</strong></div>) : <span className='muted'>当前线索没有证据项，状态不得显示为完整。</span>}</Panel>
+      <Panel title='不可变证据引用' subtitle='查看原始材料与完整性信息'>{selectedClue.evidence?.length ? selectedClue.evidence.map((item) => <ClueEvidence key={item.id} item={item} />) : <span className='muted'>当前线索没有证据项，状态不得显示为完整。</span>}</Panel>
       <QualityNotice tone='warning' title='事实与结论分离'>视频、雷达和融合值不会相互覆盖；复核仅改变 AI 线索状态。</QualityNotice>
     </DetailDrawer>}
   </AppShell>
@@ -118,7 +188,13 @@ function RuleDialog({ zones, onClose, onSave, pending, error }) {
   const [name, setName] = useState('')
   const [zoneId, setZoneId] = useState(zones[0]?.id || '')
   const [type, setType] = useState('truck_restriction')
-  return <div className='modal-backdrop'><div className='modal-card wide' role='dialog' aria-modal='true' aria-label='新建候选执法规则'><header><strong>新建候选事实规则</strong><button className='icon-action' aria-label='关闭候选规则表单' onClick={onClose}><X size={18} /></button></header><div className='form-grid'><label>规则名称<input aria-label='规则名称' value={name} onChange={(event) => setName(event.target.value)} /></label><label>候选区域<select aria-label='候选区域' value={zoneId} onChange={(event) => setZoneId(event.target.value)}><option value=''>不绑定</option>{zones.map((zone) => <option key={zone.id} value={zone.id}>{zone.name}</option>)}</select></label><label>线索类型<select aria-label='规则线索类型' value={type} onChange={(event) => setType(event.target.value)}>{Object.entries(clueLabels).map(([value, label]) => <option key={value} value={value}>{label}</option>)}</select></label></div>{error && <QualityNotice tone='danger' title='规则未保存'>{error}</QualityNotice>}<QualityNotice tone='warning' title='阈值与审批未冻结'>只保存候选事实 schema，不设置法定阈值、例外或处罚字段。</QualityNotice><footer><button className='secondary-button' onClick={onClose}>取消</button><button disabled={pending || !name} className='primary-button' onClick={() => onSave({ name, zone_id: zoneId || null, clue_type: type, definition: { mode: 'fact_only', vehicle_class: type === 'truck_restriction' ? 'truck' : 'unknown' } })}>保存候选规则</button></footer></div></div>
+  const [alertLevel, setAlertLevel] = useState('warning')
+  const [maxSpeed, setMaxSpeed] = useState('40')
+  const [minDwell, setMinDwell] = useState('30')
+  const needsSpeed = ['speed_observation', 'no_parking'].includes(type)
+  const needsDwell = ['no_parking', 'dwell', 'occupation'].includes(type)
+  const invalid = (needsSpeed && (!maxSpeed || !Number.isFinite(Number(maxSpeed)) || Number(maxSpeed) <= 0)) || (needsDwell && (!minDwell || !Number.isFinite(Number(minDwell)) || Number(minDwell) <= 0))
+  return <div className='modal-backdrop'><div className='modal-card wide' role='dialog' aria-modal='true' aria-label='新建候选执法规则'><header><strong>新建候选事实规则</strong><button className='icon-action' aria-label='关闭候选规则表单' onClick={onClose}><X size={18} /></button></header><div className='form-grid'><label>规则名称<input aria-label='规则名称' value={name} onChange={(event) => setName(event.target.value)} /></label><label>候选区域<select aria-label='候选区域' value={zoneId} onChange={(event) => setZoneId(event.target.value)}><option value=''>不绑定</option>{zones.map((zone) => <option key={zone.id} value={zone.id}>{zone.name}</option>)}</select></label><label>线索类型<select aria-label='规则线索类型' value={type} onChange={(event) => setType(event.target.value)}>{Object.entries(clueLabels).map(([value, label]) => <option key={value} value={value}>{label}</option>)}</select></label><label>告警等级<select aria-label='告警等级' value={alertLevel} onChange={(event) => setAlertLevel(event.target.value)}><option value='info'>一般</option><option value='warning'>预警</option><option value='critical'>严重</option></select></label>{needsSpeed && <label>速度阈值 km/h<input aria-label='速度阈值' type='number' min='0.01' value={maxSpeed} onChange={(event) => setMaxSpeed(event.target.value)} /></label>}{needsDwell && <label>停留阈值 秒<input aria-label='停留阈值' type='number' min='0.01' value={minDwell} onChange={(event) => setMinDwell(event.target.value)} /></label>}</div>{error && <QualityNotice tone='danger' title='规则未保存'>{error}</QualityNotice>}<QualityNotice tone='warning' title='阈值与审批未冻结'>只保存候选事实 schema，不设置法定阈值、例外或处罚字段。</QualityNotice><footer><button className='secondary-button' onClick={onClose}>取消</button><button disabled={pending || !name || invalid} className='primary-button' onClick={() => onSave({ name, zone_id: zoneId || null, clue_type: type, definition: { mode: 'fact_only', alert_level: alertLevel, vehicle_class: type === 'truck_restriction' ? 'truck' : 'unknown', ...(needsSpeed ? { max_speed_kmh: Number(maxSpeed) } : {}), ...(needsDwell ? { min_dwell_sec: Number(minDwell) } : {}) } })}>保存候选规则</button></footer></div></div>
 }
 
 export function EnforcementZonesPage() {

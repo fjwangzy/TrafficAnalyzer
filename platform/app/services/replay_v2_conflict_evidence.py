@@ -8,6 +8,7 @@ import re
 from typing import Any
 
 from app.models.survey import EvidenceItem, EvidencePackage
+from app.services.event_keyframe_archive import new_event_keyframe_backend
 from app.services.survey_storage import ContentAddressedStore
 
 
@@ -65,7 +66,7 @@ def register_replay_v2_conflict_evidence(
             raise ValueError("invalid_media_type")
         if not re.fullmatch(r"objects/[0-9a-f]{2}/[0-9a-f]{64}", storage_key):
             raise ValueError("invalid_storage_key")
-        if not re.fullmatch(r"[0-9a-f]{64}", sha256) or not storage_key.endswith(sha256):
+        if not re.fullmatch(r"[0-9a-f]{64}", sha256) or storage_key != f"objects/{sha256[:2]}/{sha256}":
             raise ValueError("invalid_sha256")
         if size_bytes <= 0:
             raise ValueError("invalid_size")
@@ -117,7 +118,7 @@ def register_replay_v2_conflict_evidence(
             package=package,
             task_id=None,
             kind=kind,
-            storage_backend="managed",
+            storage_backend=new_event_keyframe_backend(),
             storage_key=item["storage_key"],
             sha256=item["sha256"],
             media_type="image/jpeg",

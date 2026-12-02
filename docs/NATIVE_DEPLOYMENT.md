@@ -76,3 +76,11 @@ python3 scripts/build_host_platform.py --native-release --version 2026.11.03.1
 
 
 2026-11-05新增完整验证候选：2026.11.05.1，操作与实际验证限制见[NATIVE_DEPLOYMENT_2026.11.05.1.md](NATIVE_DEPLOYMENT_2026.11.05.1.md)。保留SQLite；未改迁移/依赖基线，未替代现场验收。
+
+## 从同机 PG 切换到瀚高
+
+现有原生包可用独立 `traffic-db` 进行只读预检、显式建表、停写备份和迁移、逐表对账及切换。完整步骤和中断恢复见 [生产本机 PG 迁移到瀚高](HIGHGO_MIGRATION_20261202.md)。
+
+### RustFS 事件关键帧配置
+
+在现有部署根目录放置权限为 0600 的私有 `.env.rustfs`，重启原生 Platform 后生效。包含 S3 客户端的完整原生包由正式发布流程构建。配置字段、权限以及本机验收复现方式见 [事件关键帧归档](EVENT_KEYFRAMES_RUSTFS_20261202.md)。

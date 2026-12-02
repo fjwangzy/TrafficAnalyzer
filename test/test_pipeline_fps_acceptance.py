@@ -64,3 +64,10 @@ def test_slow_commit_cannot_be_hidden_by_fast_tracker_and_show(tmp_path):
     assert result['status'] == 'failed'
     assert result['completed_fps'] == 1
     assert result['arrival_fps']['tracker'] == 3
+
+
+def test_unknown_queue_depth_is_missing_evidence_not_a_throughput_failure(tmp_path):
+    result = fps.inspect_diagnosis(diagnosis(tmp_path, rate=6, depth=-1))
+    assert result['status'] == 'not_evaluated'
+    assert result['completed_fps'] == 6
+    assert 'queue depth unavailable' in result['reason']

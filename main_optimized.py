@@ -17,7 +17,7 @@ main_stream_optimized_v2.py 的特性：
     进程 3 (proc_show_node)
         ShowNode → VideoSaver / VideoServer (MJPEG)
 
-    生产原生四进程模式另外启用 proc_pipeline_egress：
+    生产与本机原生四进程模式另外启用 proc_pipeline_egress：
         独占Kafka与本地归档，只接收新增轨迹点、只读事实及证据文件描述。
         tracker/show两路持久确认与EOF屏障完成后才结束管道。
         Mac/MPS默认仍使用三进程；FrameElement保持唯一逐帧载体。
@@ -68,7 +68,6 @@ from nodes.AutoLaneInferenceNode import AutoLaneInferenceNode
 from nodes.TrajectoryNode import TrajectoryNode
 from nodes.ConflictDetectionNode import ConflictDetectionNode
 from nodes.MotionCompensationNode import MotionCompensationNode
-from nodes.GeoJsonExportNode import GeoJsonExportNode
 from nodes.RoadMapMatchingNode import RoadMapMatchingNode
 from elements.VideoEndBreakElement import VideoEndBreakElement
 from utils_local.utils import check_and_set_env_var
@@ -325,7 +324,10 @@ def proc_tracker_update_and_calc(
     )
     trajectory_node = run_stage("init.trajectory", TrajectoryNode, config)
     lane_change_node = run_stage("init.lane_change", LaneChangeDetectionNode, config)
-    enforcement_node = run_stage("init.enforcement", EnforcementDetectionNode, config)
+    enforcement_node = (
+        run_stage("init.enforcement", EnforcementDetectionNode, config)
+        if config.get("enforcement_detection", {}).get("enabled", False) else None
+    )
     road_map_matching_node = run_stage("init.map_matching", RoadMapMatchingNode, config)
     auto_lane_node = (
         run_stage("init.auto_lane", AutoLaneInferenceNode, config)
@@ -334,9 +336,6 @@ def proc_tracker_update_and_calc(
     )
     conflict_node = run_stage("init.conflict", ConflictDetectionNode, config)
     calc_statistics_node = run_stage("init.statistics", CalcStatisticsNode, config)
-    geojson_export_node = (
-        None if four_process else run_stage("init.geojson", GeoJsonExportNode, config)
-    )
     send_info_kafka = config["pipeline"]["send_info_kafka"]
     four_process = egress_queue is not None
     if four_process:
@@ -453,9 +452,10 @@ def proc_tracker_update_and_calc(
         frame_element = run_stage(
             "tracker.map_matching", road_map_matching_node.process, frame_element
         )
-        frame_element = run_stage(
-            "tracker.enforcement", enforcement_node.process, frame_element
-        )
+        if enforcement_node is not None:
+            frame_element = run_stage(
+                "tracker.enforcement", enforcement_node.process, frame_element
+            )
         if lane_analysis_node is not None:
             frame_element = run_stage(
                 "tracker.lane_analysis", lane_analysis_node.process, frame_element
@@ -488,7 +488,6 @@ def proc_tracker_update_and_calc(
                 if four_process:
                     kafka_producer_node.closed(flush_frame.completed_tracks)
                 else:
-                    geojson_export_node.process(flush_frame)
                     if send_info_kafka:
                         kafka_producer_node.publish_completed_tracks(flush_frame)
             if send_info_kafka and not four_process:
@@ -507,9 +506,6 @@ def proc_tracker_update_and_calc(
                     "tracker.egress_delta", kafka_producer_node.frame, frame_element
                 )
         else:
-            frame_element = run_stage(
-                "tracker.geojson", geojson_export_node.process, frame_element
-            )
             if send_info_kafka:
                 frame_element = run_stage(
                     "tracker.kafka_archive", kafka_producer_node.process, frame_element
@@ -600,7 +596,7 @@ def proc_show_node(
             run_stage(
                 "init.enforcement_evidence", EnforcementEvidencePublisherNode, config
             )
-            if "kafka_producer_node" in config
+            if "kafka_producer_node" in config and config.get("enforcement_detection", {}).get("enabled", False)
             else None
         )
     if show_in_web:
@@ -728,6 +724,19 @@ def proc_pipeline_egress(queue, tracker_acks, show_acks, config, ready_event=Non
 
 @hydra.main(version_base=None, config_path="configs", config_name="app_config")
 def main(config) -> None:
+    from utils_local.analytics_schedule import restore_task_analysis_config
+    if sys.platform == "darwin":
+        # Native standalone runs follow the Platform topology. A diagnostic
+        # without Kafka keeps the three-worker path unless explicitly overridden.
+        pipeline = config.get("pipeline", {})
+        os.environ.setdefault("PIPELINE_EGRESS_ENABLED", str(bool(pipeline.get("send_info_kafka"))).lower())
+        os.environ.setdefault("HISTORY_SAMPLING_ENABLED", str(bool(pipeline.get("egress_enabled"))).lower())
+    # The Platform supplies a Mission-scoped road switch. Standalone detector
+    # launches may explicitly enable roads without changing Platform governance.
+    road_gate = os.environ.get("ROAD_FEATURES_ENABLED")
+    roads = os.environ.get("ROAD_DETECTION_ENABLED", road_gate or "false")
+    os.environ["ROAD_FEATURES_ENABLED"] = str(roads.lower() == "true" and (road_gate or "true").lower() == "true").lower()
+    restore_task_analysis_config(config, restore_local_topology=sys.platform == "darwin")
     configure_runtime_logging()
     logging.getLogger("pipeline").info(
         "PIPELINE_START tracking_profile=%s queue_maxsize=%s transport_views_optimized=%s",
@@ -854,7 +863,7 @@ def main(config) -> None:
     def shutdown(signum, _frame):
         signal.signal(signal.SIGTERM, signal.SIG_IGN)
         signal.signal(signal.SIGINT, signal.SIG_IGN)
-        if four_process and hasattr(signal, 'SIGUSR1'):
+        if hasattr(signal, 'SIGUSR1'):
             os.kill(processes[0].pid, signal.SIGUSR1)
             deadline = __import__("time").monotonic() + 120
             for worker in processes:

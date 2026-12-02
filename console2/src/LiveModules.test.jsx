@@ -1,6 +1,6 @@
 import { act, fireEvent, render, screen, waitFor, within } from '@testing-library/react'
 import { QueryClient, QueryClientProvider } from '@tanstack/react-query'
-import { beforeEach, describe, expect, it, vi } from 'vitest'
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 
 const liveMocks = vi.hoisted(() => ({
   wsCallback: null,
@@ -189,6 +189,11 @@ function mockSuccessfulApis() {
 }
 
 describe('Console2 live module migration', () => {
+  afterEach(() => {
+    vi.unstubAllEnvs()
+    vi.unstubAllGlobals()
+  })
+
   beforeEach(() => {
     window.localStorage.clear()
     Object.values(liveMocks.api).forEach((mock) => mock.mockReset())
@@ -792,7 +797,7 @@ describe('Console2 live module migration', () => {
     expect(rightPanel).toHaveAttribute('data-state', 'collapsed')
   })
 
-  it('shows recent events directly without source-health or scenario strategy panels', async () => {
+  it('restores scenario strategies alongside recent events without adding a source-health card', async () => {
     open('/monitoring?intersection_id=INT-1&source_profile_id=SRC-1')
     await screen.findByAltText('检测器输出视频流', {}, { timeout: 10_000 })
 
@@ -803,11 +808,39 @@ describe('Console2 live module migration', () => {
     expect(within(screen.getByLabelText('BEV 与实时事件面板')).queryByRole('article', { name: '按方向实时流量' })).not.toBeInTheDocument()
 
     expect(screen.queryByRole('article', { name: '实时来源健康状态' })).not.toBeInTheDocument()
-    expect(screen.queryByRole('tab', { name: '场景策略' })).not.toBeInTheDocument()
-    expect(screen.queryByRole('group', { name: '重点业务场景' })).not.toBeInTheDocument()
-    expect(screen.queryByText(/策略门禁/)).not.toBeInTheDocument()
-    expect(screen.getByRole('region', { name: '近期事件' })).toHaveTextContent('历史路径交点事件')
+    const eventsTab = screen.getByRole('tab', { name: '近期事件' })
+    await waitFor(() => expect(eventsTab).toHaveAttribute('aria-selected', 'true'))
+    expect(screen.getByRole('tabpanel', { name: '近期事件' })).toHaveTextContent('历史路径交点事件')
     expect(screen.getByRole('button', { name: '全部事件' })).toBeEnabled()
+
+    fireEvent.keyDown(eventsTab, { key: 'ArrowLeft' })
+    const strategyTab = screen.getByRole('tab', { name: '场景策略' })
+    expect(strategyTab).toHaveFocus()
+    const strategyPanel = screen.getByRole('tabpanel', { name: '场景策略' })
+    const scenarios = within(strategyPanel).getByRole('group', { name: '重点业务场景' })
+    expect(within(scenarios).getAllByRole('button')).toHaveLength(6)
+    fireEvent.click(within(scenarios).getByRole('button', { name: '动态黄闪' }))
+    expect(strategyPanel).toHaveTextContent('不形成在线建议')
+    expect(strategyPanel).toHaveTextContent('交警值守席审批')
+    expect(strategyPanel).not.toHaveTextContent('低流量窗口持续 18min')
+    expect(screen.queryByRole('tabpanel', { name: '近期事件' })).not.toBeInTheDocument()
+
+    fireEvent.click(eventsTab)
+    expect(screen.getByRole('tabpanel', { name: '近期事件' })).toHaveTextContent('历史路径交点事件')
+  })
+
+  it.each([
+    ['production with no setting', false, undefined],
+    ['development with an explicit override', true, { monitoringStrategyEnabled: false }],
+  ])('shows recent events directly in %s', async (_description, dev, config) => {
+    vi.stubEnv('DEV', dev)
+    vi.stubGlobal('__RUNTIME_CONFIG__', config)
+    open('/monitoring?intersection_id=INT-1&source_profile_id=SRC-1')
+
+    const events = await screen.findByRole('region', { name: '近期事件' })
+    expect(await within(events).findByText('历史路径交点事件')).toBeVisible()
+    expect(screen.queryByRole('tablist', { name: '右侧分析工作区' })).not.toBeInTheDocument()
+    expect(screen.queryByText('场景研判')).not.toBeInTheDocument()
   })
 
   it('keeps world-coordinate tracks off the detector video and renders them only on the BEV map', async () => {

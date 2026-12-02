@@ -323,6 +323,16 @@ class KafkaActiveTrajectoriesTest(unittest.TestCase):
         self.assertEqual(message["time_quality"], "verified")
         self.assertEqual(message["quality_status"], "verified")
 
+    def test_map_quality_does_not_promote_an_enforcement_clue(self):
+        frame = FrameElement("test", None, 1.0, 1, {})
+        producer = self._producer_without_kafka()
+        for geo_quality, expected in [("verified", "unverified"), ("degraded", "degraded")]:
+            frame.geo_reference_quality = {"status": geo_quality}
+            message = producer._canonical_envelope(
+                "uav_enforcement_clue", {"quality_status": "unverified"}, frame
+            )
+            self.assertEqual(message["quality_status"], expected)
+
     def test_offline_recorded_time_remains_reconstructed(self):
         frame = FrameElement(
             "Processing of replay.mp4",

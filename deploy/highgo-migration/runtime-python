@@ -1,0 +1,9 @@
+#!/bin/sh
+set -eu
+root=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)
+runtime="$root/runtime"
+export PYTHONHOME="$runtime/python" PSYCOPG_IMPL=python HIGHGO_LIBRARY_DIR="$runtime/highgo"
+export HOST_RUNTIME_LOADER="$runtime/lib/ld-linux-aarch64.so.1"
+unset PYTHONPATH PYTHONUSERBASE PYTHONSAFEPATH TRAFFIC_NATIVE_PYTHON LD_PRELOAD LD_LIBRARY_PATH
+exec "$HOST_RUNTIME_LOADER" --library-path "$runtime/highgo:$runtime/lib:$runtime/python/lib" \
+    --preload "$runtime/highgo/libpq.so.5" "$runtime/python/bin/python3.11" -s -B "$@"

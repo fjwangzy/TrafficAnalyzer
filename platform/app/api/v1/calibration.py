@@ -571,7 +571,7 @@ async def create_lane_task_from_survey_frame(
     roads = ((context.payload or {}).get("intersection") or {}) if context else {}
     return _lane_store(request).ensure_task_from_snapshot(
         task.inter_id,
-        image_path.read_bytes(),
+        image_path if isinstance(image_path, bytes) else image_path.read_bytes(),
         frame.image_width,
         frame.image_height,
         frame.id,

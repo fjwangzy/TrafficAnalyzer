@@ -86,7 +86,7 @@ class PipelineManagerTest(unittest.IsolatedAsyncioTestCase):
             camera_id_start=1_700_000_000,
         )
 
-        with patch(
+        with patch.object(settings, "road_detection_enabled", True), patch(
             "app.services.pipeline_executor.asyncio.create_subprocess_exec",
             side_effect=fake_exec,
         ):
@@ -197,10 +197,16 @@ class PipelineManagerTest(unittest.IsolatedAsyncioTestCase):
                 drone_id="drone_1",
                 intersection_id="INT-1",
                 video_src="test_videos/demo.mp4",
+                runtime_map_bundle=RUNTIME_MAP_BUNDLE,
+                enforcement_snapshot={"rules": [{"id": "ignored"}]},
             )
         self._monitor_task = manager._monitor_task
 
         self.assertEqual(pipeline.status, PipelineStatus.RUNNING)
+        launch_env = create_subprocess.await_args.kwargs["env"]
+        for key in ("ROAD_DETECTION_ENABLED", "ROAD_FEATURES_ENABLED", "ENFORCEMENT_DETECTION_ENABLED", "LANE_CHANGE_DETECTION_ENABLED"):
+            self.assertEqual(launch_env[key], "false")
+        self.assertNotIn("ENFORCEMENT_RUNTIME_SNAPSHOT_JSON", launch_env)
         self.assertIsNone(pipeline.map_version_id)
         self.assertEqual(pipeline.road_context_status, "missing")
         self.assertEqual(pipeline.frame_stride, 3)

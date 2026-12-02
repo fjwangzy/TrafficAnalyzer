@@ -285,6 +285,7 @@ class KafkaConsumerService:
                 "road_context_status": normalized.get("road_context_status") or business_data.get("road_context_status"),
                 "quality_status": normalized.get("quality_status") or business_data.get("quality_status"),
                 "time_quality": normalized.get("time_quality") or business_data.get("time_quality"),
+                "occurred_at": str(normalized["occurred_at"]).replace(" ", "T") if normalized.get("occurred_at") else None,
             }
         msg_type = result.msg_type
         intersection_id = data.get("inter_id") or data.get("intersection_id")
@@ -308,9 +309,9 @@ class KafkaConsumerService:
                 await self._handle_system_metrics(data)
             elif msg_type == "uav_telemetry":
                 await self._handle_telemetry(data)
-            elif msg_type == "uav_replay_mission":
-                # Mission lifecycle messages are durable control-plane facts.
-                # They intentionally have no realtime monitoring projection.
+            elif msg_type in {"uav_replay_mission", "uav_track_relation", "uav_track_chunk"}:
+                # The replay store owns lifecycle, relation and chunk receipts.
+                # These persisted facts have no individual WebSocket projection.
                 pass
             else:
                 raise ValueError(f"Unsupported persisted msg_type: {msg_type}")
@@ -376,8 +377,8 @@ class KafkaConsumerService:
         }
         await self._ws.broadcast(f"uav_intersection:{intersection_id}", ws_msg)
 
-        # Check alert rules
-        if self._alert_engine:
+        # Historical recordings do not contribute to live alarm windows.
+        if self._alert_engine and not data.get("recording_capture_time_source"):
             try:
                 await self._alert_engine.check_stats(intersection_id, data)
             except Exception as error:
@@ -459,6 +460,10 @@ class KafkaConsumerService:
         }
         await self._ws.broadcast(f"uav_intersection:{intersection_id}", ws_msg)
 
+        # The replay fact is already stored and visible by its capture time.
+        # Its historical occurrence must not trigger live alarm rules.
+        if data.get("recording_capture_time_source"):
+            return
         # T-104: 记录冲突事件并检查冲突频率
         if self._alert_engine:
             self._alert_engine.record_conflict(intersection_id, data.get("message_id"))
@@ -516,7 +521,10 @@ class KafkaConsumerService:
             return True
 
         for idx, existing in enumerate(buf):
-            if self._conflict_pair_key(existing) != pair_key:
+            if (
+                self._conflict_pair_key(existing) != pair_key
+                or existing.get("mission_id") != data.get("mission_id")
+            ):
                 continue
             if data.get("message_id") and existing.get("message_id") == data.get("message_id"):
                 return True

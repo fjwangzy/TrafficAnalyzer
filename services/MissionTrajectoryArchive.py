@@ -335,7 +335,7 @@ def _derive_episodes(points: list[dict]) -> list[dict]:
     return episodes
 
 
-def _derive_maneuvers(points: list[dict]) -> list[dict]:
+def _derive_u_turns(points: list[dict]) -> list[dict]:
     """Detect high-confidence geometric U-turns without inferring road intent."""
 
     run = _world_run(points)
@@ -422,8 +422,73 @@ def _derive_maneuvers(points: list[dict]) -> list[dict]:
     ]
 
 
+def _derive_maneuvers(points: list[dict], lane_model=None, support="track", lane_change_enabled=True) -> list[dict]:
+    from utils_local.lane_change import detect_lane_change
+
+    maneuvers = _derive_u_turns(points)
+    if not lane_change_enabled:
+        return maneuvers
+    run = _world_run(points)
+    space = "ENU"
+    if len(run) < 7:
+        # Pixel inference is only meaningful in a verified hovering image frame.
+        runs, current = [], []
+        previous_reference = None
+        for point in points:
+            quality = point.get("quality") or {}
+            if (point.get("pixel") is not None and quality.get("flight_phase") == "hover_verified"
+                    and not _has_tracking_quality_gap(quality)):
+                reference = quality.get("flight_segment_id")
+                if current and reference != previous_reference:
+                    runs.append(current)
+                    current = []
+                current.append(point)
+                previous_reference = reference
+            else:
+                if current:
+                    runs.append(current)
+                current = []
+        if current:
+            runs.append(current)
+        run = max(runs, key=len, default=[])
+        space = "hover_pixels"
+    if not run or any(_has_tracking_quality_gap(p.get("quality")) for p in run):
+        return maneuvers
+    key = "enu_m" if space == "ENU" else "pixel"
+    observations = [(p[key][0], p[key][1], p["source_timestamp_sec"]) for p in run]
+    fact = detect_lane_change(observations, min_lateral_displacement=2.0 if space == "ENU" else 12.0)
+    if fact:
+        from utils_local.trajectory_lanes import TrajectoryLaneModel
+        model = lane_model if lane_model is not None else TrajectoryLaneModel()
+        if model.enabled:
+            fact.update(model.infer(observations, fact, space=space, support=support,
+                reference=(run[0].get("quality") or {}).get("flight_segment_id")))
+        else:
+            from utils_local.model_outputs import lane_transition
+            fact.update(lane_transition(fact, [
+                {"timestamp": p["source_timestamp_sec"], "lane_id": (p.get("quality") or {}).get("matched_lane_key"),
+                 "quality": (p.get("quality") or {}).get("road_match_quality")}
+                for p in run
+            ]))
+        peak = min(run, key=lambda p: abs(p["source_timestamp_sec"] - fact["peak_time_sec"]))
+        origin = run[0]["source_timestamp_sec"] - run[0]["offset_ms"] / 1000
+        maneuvers.append({
+            "kind": "lane_change",
+            **{key: fact[key] for key in ("direction", "from_lane", "to_lane", "lane_match_quality", "lane_match_reason")},
+            "start_offset_ms": round((fact["start_time_sec"] - origin) * 1000),
+            "end_offset_ms": round((fact["end_time_sec"] - origin) * 1000),
+            "quality_status": "unverified",
+            "confidence": 1.0,
+            "evidence": {**fact, "inference_basis": "trajectory_only_enu" if space == "ENU" else "trajectory_only_hover_pixels",
+                         "position_enu_m": peak["enu_m"], "position_gcj02": peak.get("gcj02"),
+                         "frame_num": peak.get("frame_num")},
+            "algorithm_version": "trajectory-lateral-shift/v1",
+        })
+    return maneuvers
+
+
 def _journey_from_segment(
-    segment: dict, mission_start: float, full_sequence: bool = False
+    segment: dict, mission_start: float, full_sequence: bool = False, lane_model=None, lane_change_enabled=True
 ) -> dict:
     count = _validate_segment(segment)
     points = []
@@ -461,7 +526,7 @@ def _journey_from_segment(
                     quality="world_coordinates_unavailable",
                 )
     episodes = _derive_episodes(points)
-    maneuvers = _derive_maneuvers(points)
+    maneuvers = _derive_maneuvers(points, lane_model, support=(segment.get("source_runtime_track_ids") or [segment.get("track_id")])[0], lane_change_enabled=lane_change_enabled)
     _annotate_sampling_boundaries(points)
     indices = list(range(len(points))) if full_sequence else _retain_indices(points)
     retained = [points[index] for index in indices]
@@ -474,6 +539,7 @@ def _journey_from_segment(
         "source_point_count": count,
         "retained_point_count": len(retained),
         "sampling": {
+            "lane_change_detection_enabled": lane_change_enabled,
             "algorithm_version": SAMPLING_VERSION,
             "moving_max_interval_ms": 500,
             "stopped_max_interval_ms": 2000,
@@ -513,10 +579,9 @@ def _merge_candidate(left: dict, right: dict) -> dict | None:
     )
     if gap <= 0 or gap > 2.0:
         return None
-    appearance = _cosine(
-        left.get("appearance_embedding"), right.get("appearance_embedding")
-    )
-    if appearance is None or appearance < 0.90:
+    left_embedding = left.get("appearance_embedding")
+    right_embedding = right.get("appearance_embedding")
+    if not left_embedding or not right_embedding or len(left_embedding) != len(right_embedding):
         return None
     left_world = left["trajectory_enu_m"][-1]
     right_world = right["trajectory_enu_m"][0]
@@ -532,6 +597,9 @@ def _merge_candidate(left: dict, right: dict) -> dict | None:
         motion_space = "pixel"
         if motion_distance > 50.0:
             return None
+    appearance = _cosine(left_embedding, right_embedding)
+    if appearance is None or appearance < 0.90:
+        return None
     return {
         "predecessor_runtime_track_id": str(left.get("track_id")),
         "successor_runtime_track_id": str(right.get("track_id")),
@@ -585,7 +653,7 @@ def _combine_segments(group: list[dict]) -> dict:
 
 
 def _merge_segments(
-    segments: list[dict], mission_start: float, full_sequence: bool = False
+    segments: list[dict], mission_start: float, full_sequence: bool = False, lane_model=None, lane_change_enabled=True
 ) -> list[dict]:
     ordered = sorted(
         segments, key=lambda item: float(item["trajectory_timestamps_sec"][0])
@@ -641,7 +709,7 @@ def _merge_segments(
             )
         consumed.update(group_indices)
         combined = _combine_segments([ordered[item] for item in group_indices])
-        journey = _journey_from_segment(combined, mission_start, full_sequence)
+        journey = _journey_from_segment(combined, mission_start, full_sequence, lane_model, lane_change_enabled)
         journey["track_id"] = combined["track_id"]
         journey["source_runtime_track_ids"] = combined["source_runtime_track_ids"]
         journey["reid_evidence"] = evidence_rows
@@ -649,7 +717,7 @@ def _merge_segments(
     for index in range(len(ordered)):
         if index not in consumed:
             combined = _combine_segments([ordered[index]])
-            journey = _journey_from_segment(combined, mission_start, full_sequence)
+            journey = _journey_from_segment(combined, mission_start, full_sequence, lane_model, lane_change_enabled)
             journey["source_runtime_track_ids"] = combined["source_runtime_track_ids"]
             journey["reid_evidence"] = []
             groups.append(journey)
@@ -727,6 +795,9 @@ class MissionTrajectoryArchive:
         appearance_model_path: str | os.PathLike[str] | None = None,
         appearance_encoder: Callable[[list[Any]], list[list[float]]] | None = None,
         sampling_policy: dict | None = None,
+        lane_inference_config: dict | None = None,
+        lane_change_enabled: bool = True,
+        analysis_config: dict | None = None,
     ) -> None:
         self.sampling_policy = (
             {
@@ -741,7 +812,13 @@ class MissionTrajectoryArchive:
             and type(self.sampling_policy["enabled"]) is not bool
         ):
             raise ValueError("sampling enabled must be a boolean")
+        if type(lane_change_enabled) is not bool:
+            raise ValueError("lane_change_enabled must be boolean")
+        self.lane_change_enabled = lane_change_enabled
+        self.analysis_config = {**(analysis_config or {}), "lane_change_enabled": lane_change_enabled}
         self.event_windows = {}
+        self.lane_inference_config = lane_inference_config
+        self._lane_models = {}
         self.spool_root = Path(spool_root).expanduser().resolve()
         self.appearance_model_path = (
             Path(appearance_model_path).expanduser().resolve()
@@ -749,6 +826,42 @@ class MissionTrajectoryArchive:
             else None
         )
         self.appearance_encoder = appearance_encoder
+
+    def lane_change_for(self, mission_id):
+        path = self._mission_dir(mission_id) / "manifest.json"
+        if path.exists():
+            manifest = json.loads(path.read_text())
+            enabled = manifest.get("analysis_features", {}).get("lane_change_enabled", True)
+            if type(enabled) is not bool:
+                raise ValueError("invalid frozen lane change policy")
+            return enabled
+        return self.lane_change_enabled
+
+    def lane_model(self, mission_id):
+        if not self.lane_change_for(mission_id):
+            return None
+        from utils_local.trajectory_lanes import TrajectoryLaneModel
+        if mission_id not in self._lane_models:
+            path = self._mission_dir(mission_id) / "trajectory-lanes.json"
+            required = path.with_suffix(".required.json")
+            if required.exists() and not path.exists():
+                raise ValueError("persisted trajectory lane model is missing; refusing to renumber")
+            state = json.loads(path.read_text()) if path.exists() else None
+            self._lane_models[mission_id] = TrajectoryLaneModel(self.lane_inference_config,
+                scope=mission_id, state=state)
+        return self._lane_models[mission_id]
+
+    def save_lane_model(self, mission_id):
+        model = self.lane_model(mission_id)
+        if model is None or not model.lanes:
+            return
+        path = self._mission_dir(mission_id) / "trajectory-lanes.json"
+        if model.dirty:
+            _atomic_json(path, model.state())
+        required = path.with_suffix(".required.json")
+        if not required.exists():
+            _atomic_json(required, {"version": "trajectory-lanes/v1", "scope": mission_id})
+        model.dirty = False
 
     def _encode_appearance(self, segments: list[dict]) -> None:
         selected = [
@@ -859,6 +972,7 @@ class MissionTrajectoryArchive:
                 "segments": [],
                 "recorded_segment_count": 0,
                 "recorded_point_count": 0,
+                "analysis_features": self.analysis_config,
             }
         if manifest.get("sampling_policy") != self.sampling_policy:
             if manifest_path.exists():
@@ -981,10 +1095,11 @@ class MissionTrajectoryArchive:
             or [float(manifest.get("observed_end_source_sec", mission_start))]
         )
         journeys = (
-            _merge_segments(segments, mission_start, self.sampling_policy is not None)
+            _merge_segments(segments, mission_start, self.sampling_policy is not None, self.lane_model(mission_id), self.lane_change_for(mission_id))
             if segments
             else []
         )
+        self.save_lane_model(mission_id)
         _derive_road_queues(journeys)
         fixed_end = None
         if self.sampling_policy is not None:
@@ -1051,6 +1166,7 @@ class MissionTrajectoryArchive:
                 if self.sampling_policy is not None
                 else SPEED_VERSION,
                 "behavior": BEHAVIOR_VERSION,
+                "lane_inference": "trajectory-lanes/v1",
                 "reid": "conservative-motion-appearance/v1",
             },
             "accuracy": {

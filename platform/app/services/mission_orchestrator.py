@@ -3,7 +3,10 @@
 from __future__ import annotations
 
 import asyncio
+import re
 import json
+import hashlib
+import hmac
 import logging
 import math
 import os
@@ -17,7 +20,6 @@ from urllib.parse import urlsplit
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 from sqlalchemy import select, text
-from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 from app.core.config import settings
@@ -43,7 +45,10 @@ from app.schemas.mission import (
 )
 from app.services.pipeline_manager import detector_video_stream_url
 from app.services.road_context import RoadContext
+from app.services.recording_source import inspect_recording, recording_files_unchanged
+from app.services.recording_results import lock_recording, recorded_identity, recording_write_lock, retire_result
 from app.services.runtime_capabilities import capability_report_from_runtime_quality
+from app.services.source_directory_scan import scan_source_directory
 from utils_local.coordinates import normalize_telemetry_position
 
 logger = logging.getLogger(__name__)
@@ -57,11 +62,12 @@ def resolve_tracking_profile(requested: str | None) -> tuple[str, str]:
 
 
 class MissionError(RuntimeError):
-    def __init__(self, detail: str, status_code: int = 422, code: str = "mission_invalid"):
+    def __init__(self, detail: str, status_code: int = 422, code: str = "mission_invalid", **context):
         super().__init__(detail)
         self.detail = detail
         self.status_code = status_code
         self.code = code
+        self.context = context
 
 
 class PipelineRuntimeAdapter(Protocol):
@@ -77,6 +83,11 @@ class PipelineManagerAdapter:
     async def start(self, **kwargs) -> dict:
         pipeline = await self._manager.start_pipeline(**kwargs)
         return pipeline.to_dict()
+
+    async def preflight(self, **params) -> None:
+        await self._manager.preflight_recording(
+            params["video_src"], params["telemetry_file_path"]
+        )
 
     async def stop(self, pipeline_id: str) -> dict | None:
         pipeline = await self._manager.stop_pipeline(pipeline_id)
@@ -216,13 +227,16 @@ class SourceValidator:
             for root in configured
         )
 
-    def resolve_local(self, location: str, suffix: str | tuple[str, ...]) -> Path:
+    @property
+    def roots(self) -> tuple[Path, ...]:
+        return self._roots
+
+    def local_path(self, location: str) -> Path:
         candidate = Path(location)
-        resolved = (
-            (self._project_root / candidate).resolve()
-            if not candidate.is_absolute()
-            else candidate.resolve()
-        )
+        return (self._project_root / candidate).resolve()
+
+    def resolve_local(self, location: str, suffix: str | tuple[str, ...]) -> Path:
+        resolved = self.local_path(location)
         suffixes = (suffix,) if isinstance(suffix, str) else suffix
         if resolved.suffix.lower() not in suffixes:
             raise MissionError(f"expected {'/'.join(suffixes)} source", code="source_type_mismatch")
@@ -254,6 +268,9 @@ class SourceValidator:
                 raise MissionError("video and telemetry modes differ", code="source_mode_mismatch")
             if video.mode == "local":
                 self.resolve_local(video.location, ".mp4")
+                scan_error = ((telemetry.config or {}).get("directory_scan") or {}).get("error")
+                if scan_error:
+                    return "invalid", scan_error
                 if telemetry.source_type == "srt":
                     self.resolve_local(telemetry.location, ".srt")
                 elif telemetry.source_type == "file":
@@ -452,6 +469,12 @@ class MissionOrchestrator:
             await session.commit()
             return self._drone_dict(row)
 
+    async def scan_sources(self) -> dict:
+        try:
+            return await scan_source_directory(self._sessions, self._validator)
+        except OSError as exc:
+            raise MissionError("无法读取已配置的视频目录", 503, "source_scan_unavailable") from exc
+
     async def update_drone(self, drone_id: str, body: DroneUpdate) -> dict:
         async with self._sessions() as session:
             row = await session.get(DroneRecord, drone_id)
@@ -612,12 +635,132 @@ class MissionOrchestrator:
             await session.delete(plan)
             await session.commit()
 
-    async def create_manual_mission(self, body: MissionCreate, actor_id: int | None = None) -> dict:
+    async def _recording(self, video, telemetry, direct=None) -> dict | None:
+        if direct is None and (video is None or video.mode != "local"):
+            return None
+        try:
+            path = self._validator.resolve_local(
+                direct["video_src"] if direct else video.location, ".mp4"
+            )
+            source = direct.get("telemetry_source") if direct else telemetry.source_type
+            telemetry_path = direct.get("telemetry_file_path") if direct else telemetry.location
+            if telemetry_path and not source:
+                source = "srt" if Path(telemetry_path).suffix.lower() == ".srt" else "file"
+            if source not in {None, "srt", "file"} or bool(source) != bool(telemetry_path):
+                raise ValueError("offline telemetry requires an SRT or file and its source type")
+            sidecar = self._validator.resolve_local(
+                telemetry_path, ".srt" if source == "srt" else (".json", ".txt")
+            ) if telemetry_path else None
+            config = direct if direct else (telemetry.config or {})
+            offset = float(config.get("telemetry_time_offset_sec" if direct else "time_offset_sec") or 0)
+            if not math.isfinite(offset):
+                raise ValueError("recording telemetry time offset must be finite")
+            recording = await asyncio.to_thread(inspect_recording, path, sidecar, source, offset)
+            recording["telemetry_sync_tolerance_sec"] = config.get(
+                "telemetry_sync_tolerance_sec" if direct else "sync_tolerance_sec"
+            ) or 0.5
+            recording["telemetry_camera_lens_policy"] = config.get("camera_lens_policy", "standard_wide_1x")
+            return recording
+        except (OSError, ValueError, TypeError) as exc:
+            raise MissionError(str(exc), code="recording_preflight_failed") from exc
+
+    async def _reserve_recording(
+        self, session, mission, recording, request, confirmation=None, *, scheduled=False, drone_active=None
+    ):
+        sha256 = recording["video"]["sha256"]
+        await lock_recording(session, sha256)
+        history = list((await session.scalars(select(MissionRecord).where(
+            recorded_identity(sha256),
+            MissionRecord.superseded_at.is_(None),
+        ).order_by(MissionRecord.created_at.desc(), MissionRecord.id.desc()))).all())
+        previous = next((row for row in history if row.recording_sha256 == sha256), None)
+        previous = previous or (history[0] if history else None)
+        active = next((row for row in history if row.status in {"pending", "starting", "running"}), None)
+        if active:
+            if not scheduled:
+                return active
+            raise MissionError("recording already has an active Mission", 409, "recording_active",
+                               previous_mission_id=active.id)
+        if drone_active:
+            raise MissionError(f"drone already has active mission {drone_active.id}", 409, "drone_mission_active")
+        if mission.video_source_id:
+            candidates = (await session.scalars(select(MissionRecord).where(
+                MissionRecord.video_source_id == mission.video_source_id,
+                MissionRecord.superseded_at.is_(None),
+                MissionRecord.recording_sha256.is_(None),
+                MissionRecord.status.not_in(("pending", "skipped")),
+            ))).all()
+            unverifiable = [
+                row.id for row in candidates
+                if not re.fullmatch(r"[0-9a-f]{64}", str(
+                    ((row.context_snapshot.get("input_files") or {}).get("video") or {}).get("sha256")
+                    or (row.context_snapshot.get("recording_identity_evidence") or {}).get("sha256") or ""
+                ))
+            ]
+            if unverifiable:
+                mission.context_snapshot = {
+                    **mission.context_snapshot,
+                    "recording_history_unverified_ids": sorted(unverifiable),
+                }
+        if previous:
+            request_binding = json.dumps(
+                [sha256, recording, sorted(row.id for row in history), mission.created_by, request], sort_keys=True
+            ).encode()
+            expected = hmac.new(
+                settings.jwt_secret_key.encode(), request_binding, hashlib.sha256
+            ).hexdigest()
+            if scheduled or not confirmation or not hmac.compare_digest(confirmation, expected):
+                raise MissionError(
+                    "此视频已有检测记录。确认后将清空旧结果，再启动新任务。", 409,
+                    "recording_confirmation_required",
+                    confirmation_token=expected if not scheduled else None,
+                    previous_mission_id=previous.id,
+                    previous_status=previous.status,
+                    previous_mission_ids=[row.id for row in history],
+                    unverified_history_count=len(mission.context_snapshot.get("recording_history_unverified_ids", [])),
+                    previous_started_at=previous.actual_start_at or previous.scheduled_start_at,
+                    previous_ended_at=previous.actual_end_at,
+                )
+        elif confirmation:
+            raise MissionError("recording confirmation is stale", 409, "recording_confirmation_stale")
+        if not recording_files_unchanged(recording):
+            raise MissionError("recording files changed during preflight", code="recording_preflight_failed")
+        mission.context_snapshot = {**mission.context_snapshot, "recording": recording}
+        params = await self._runtime_params(session, mission)
+        preflight = getattr(self._pipeline, "preflight", None)
+        if preflight:
+            try:
+                await preflight(**params)
+            except (OSError, ValueError, RuntimeError) as exc:
+                raise MissionError(str(exc), code="recording_preflight_failed") from exc
+        if not recording_files_unchanged(recording):
+            raise MissionError("recording files changed during preflight", code="recording_preflight_failed")
+        if previous:
+            await recording_write_lock(session, exclusive=True)
+            for row in history:
+                await retire_result(session, row)
+            await session.flush()
+        mission.recording_sha256 = sha256
+        return None
+
+    async def _launch_new_mission(self, session, mission, recording):
+        session.add(mission)
+        await session.flush()
+        if recording:
+            # Make result ownership visible to Kafka before the child can emit.
+            await session.commit()
+        await self._start_mission(session, mission)
+        await session.commit()
+
+    async def create_manual_mission(
+        self, body: MissionCreate, actor_id: int | None = None, *, direct: dict | None = None
+    ) -> dict:
         now = _now()
         end_at = _utc(body.scheduled_end_at) if body.scheduled_end_at else now + timedelta(hours=1)
         if end_at <= now:
             raise MissionError("scheduled_end_at must be in the future")
         async with self._sessions() as session:
+            await lock_recording(session, "drone:" + body.drone_id)
             drone = await session.get(DroneRecord, body.drone_id)
             if drone is None:
                 # Compatibility: persist previously implicit devices instead of recreating an in-memory truth.
@@ -626,31 +769,28 @@ class MissionOrchestrator:
                 await session.flush()
             if not drone.enabled:
                 raise MissionError("drone is disabled", code="drone_disabled")
-            active = (
-                await session.execute(
-                    select(MissionRecord).where(
-                        MissionRecord.drone_id == body.drone_id,
-                        MissionRecord.status.in_(("pending", "starting", "running")),
-                    )
-                )
-            ).scalars().first()
-            if active is not None:
-                raise MissionError(
-                    f"drone already has active mission {active.id}",
-                    409,
-                    "drone_mission_active",
-                )
             snapshot: dict = {
                 "quality_status": "unverified",
             }
             video_id = telemetry_id = None
-            pair = await self._pair(session, body.source_profile_id)
-            if pair is None or pair[0].drone_id != body.drone_id:
-                raise MissionError("source profile not found for drone", code="source_profile_invalid")
-            if pair[0].validation_status == "invalid" or pair[1].validation_status == "invalid":
-                raise MissionError("source profile is invalid", code="source_profile_invalid")
-            video_id, telemetry_id = pair[0].id, pair[1].id
-            snapshot["source_profile_id"] = body.source_profile_id
+            pair = None if direct else await self._pair(session, body.source_profile_id)
+            if direct is None:
+                if pair is None or pair[0].drone_id != body.drone_id:
+                    raise MissionError("source profile not found for drone", code="source_profile_invalid")
+                if any(not source.enabled or source.validation_status == "invalid" for source in pair):
+                    raise MissionError("source profile is invalid", code="source_profile_invalid")
+                video_id, telemetry_id = pair[0].id, pair[1].id
+            recording = await self._recording(*(pair or (None, None)), direct)
+            source_profile_id = body.source_profile_id
+            if direct:
+                source_profile_id = "SRC-" + recording["video"]["sha256"][:32].upper()
+            snapshot["source_profile_id"] = source_profile_id
+            active = await session.scalar(select(MissionRecord).where(
+                MissionRecord.drone_id == body.drone_id,
+                MissionRecord.status.in_(("pending", "starting", "running")),
+            ).limit(1))
+            if active and recording is None:
+                raise MissionError(f"drone already has active mission {active.id}", 409, "drone_mission_active")
             tracking_profile, selection_reason = resolve_tracking_profile(
                 body.tracking_profile
             )
@@ -658,19 +798,23 @@ class MissionOrchestrator:
             snapshot["tracking_profile_selection_reason"] = selection_reason
             if body.frame_stride is not None:
                 snapshot["frame_stride"] = body.frame_stride
-            try:
-                runtime_context = await self._road_context.select_runtime(
-                    body.inter_id,
-                    body.source_profile_id,
-                    road_data_version=body.road_data_version,
-                    map_version_id=body.map_version_id,
-                )
-            except LookupError as exc:
-                runtime_context = None
-                snapshot["road_context_selection"] = {
-                    "status": "missing",
-                    "reason": str(exc),
-                }
+            features = settings.detection_features()
+            snapshot["detection_features"] = features
+            runtime_context = None
+            if features["road"]:
+                try:
+                    runtime_context = await self._road_context.select_runtime(
+                        body.inter_id,
+                        source_profile_id,
+                        road_data_version=body.road_data_version,
+                        map_version_id=body.map_version_id,
+                    )
+                except LookupError as exc:
+                    runtime_context = None
+                    snapshot["road_context_selection"] = {
+                        "status": "missing",
+                        "reason": str(exc),
+                    }
             resolved_road_data_version = body.road_data_version or "unverified"
             if runtime_context is not None:
                 resolved_road_data_version = runtime_context.road_data_version
@@ -687,10 +831,15 @@ class MissionOrchestrator:
                 scheduled_start_at=now, scheduled_end_at=end_at, status="starting",
                 context_snapshot=snapshot, created_by=actor_id,
             )
-            session.add(mission)
-            await session.flush()
-            await self._start_mission(session, mission)
-            await session.commit()
+            if recording:
+                existing = await self._reserve_recording(
+                    session, mission, recording,
+                    {"create": body.model_dump(mode="json", exclude={"confirmation_token"}), "direct": direct},
+                    body.confirmation_token, drone_active=active,
+                )
+                if existing:
+                    return await self._mission_dict(session, existing)
+            await self._launch_new_mission(session, mission, recording)
             return await self._mission_dict(session, mission)
 
     async def stop_mission(self, mission_id: str, reason: str) -> dict:
@@ -710,7 +859,7 @@ class MissionOrchestrator:
             await session.commit()
             return await self._mission_dict(session, mission)
 
-    async def retry_mission(self, mission_id: str, reason: str, actor_id: int | None = None) -> dict:
+    async def retry_mission(self, mission_id: str, reason: str, actor_id: int | None = None, confirmation=None) -> dict:
         async with self._sessions() as session:
             original = await session.get(MissionRecord, mission_id)
             if original is None:
@@ -728,10 +877,33 @@ class MissionOrchestrator:
                 scheduled_start_at=now, scheduled_end_at=now + duration, status="starting",
                 context_snapshot={**original.context_snapshot, "retry_reason": reason}, created_by=actor_id,
             )
-            session.add(retry)
-            await session.flush()
-            await self._start_mission(session, retry)
-            await session.commit()
+            video = await session.get(VideoSourceRecord, retry.video_source_id) if retry.video_source_id else None
+            telemetry = await session.get(TelemetrySourceRecord, retry.telemetry_source_id) if retry.telemetry_source_id else None
+            old_recording = original.context_snapshot.get("recording")
+            direct = None
+            if old_recording and video is None:
+                direct = {
+                    "video_src": old_recording["video"]["path"],
+                    "telemetry_source": old_recording["telemetry_source"],
+                    "telemetry_file_path": old_recording["telemetry"]["path"] if old_recording["telemetry"] else None,
+                    "telemetry_time_offset_sec": old_recording["telemetry_time_offset_sec"],
+                    "telemetry_sync_tolerance_sec": old_recording["telemetry_sync_tolerance_sec"],
+                }
+            recording = await self._recording(video, telemetry, direct)
+            await lock_recording(session, "drone:" + retry.drone_id)
+            active = await session.scalar(select(MissionRecord).where(
+                MissionRecord.drone_id == retry.drone_id,
+                MissionRecord.status.in_(("pending", "starting", "running")),
+            ).limit(1))
+            if active and (recording is None or active.recording_sha256 != recording["video"]["sha256"]):
+                raise MissionError(f"drone already has active mission {active.id}", 409, "drone_mission_active")
+            if recording:
+                existing = await self._reserve_recording(
+                    session, retry, recording, {"retry": mission_id, "reason": reason}, confirmation
+                )
+                if existing:
+                    return await self._mission_dict(session, existing)
+            await self._launch_new_mission(session, retry, recording)
             return await self._mission_dict(session, retry)
 
     # -- Scheduler ------------------------------------------------------
@@ -867,13 +1039,32 @@ class MissionOrchestrator:
         if mission is not None:
             return 0
         mission = self._mission_from_plan(plan, occurrence, "starting")
-        session.add(mission)
+        video = await session.get(VideoSourceRecord, mission.video_source_id)
+        telemetry = await session.get(TelemetrySourceRecord, mission.telemetry_source_id)
         try:
+            recording = await self._recording(video, telemetry)
+            if recording:
+                await lock_recording(session, "drone:" + mission.drone_id)
+                active = await session.scalar(select(MissionRecord.id).where(
+                    MissionRecord.drone_id == mission.drone_id,
+                    MissionRecord.status.in_(("pending", "starting", "running")),
+                ).limit(1))
+                if active:
+                    raise MissionError(f"drone already has active mission {active}", 409, "drone_mission_active")
+                await self._reserve_recording(session, mission, recording, {}, scheduled=True)
+        except MissionError as exc:
+            mission.status = "skipped"
+            mission.reason_code = exc.code
+            mission.error_message = exc.detail
+            session.add(mission)
             await session.flush()
-        except IntegrityError:
-            await session.rollback()
-            return 0
-        await self._start_mission(session, mission)
+            return 1
+        if recording:
+            await self._launch_new_mission(session, mission, recording)
+        else:
+            session.add(mission)
+            await session.flush()
+            await self._start_mission(session, mission)
         return 1
 
     # -- Internal implementation ---------------------------------------
@@ -894,7 +1085,11 @@ class MissionOrchestrator:
                 mission.reason_code = "drone_mission_active"
                 mission.error_message = f"drone already has active mission {active.id}"
                 return
+            if mission.superseded_at:
+                raise MissionError("recording Mission has been superseded", 409, "recording_superseded")
             params = await self._runtime_params(session, mission)
+            if params.get("recording") and not recording_files_unchanged(params["recording"]):
+                raise MissionError("recording files changed since Mission reservation", code="recording_preflight_failed")
             runtime = await self._pipeline.start(**params)
             mission.context_snapshot = {
                 **mission.context_snapshot,
@@ -940,12 +1135,42 @@ class MissionOrchestrator:
         legacy = mission.context_snapshot.get("legacy_source")
         if legacy:
             raise MissionError("legacy source missions are retired; bind a SourceProfile", code="legacy_source_retired")
-        video = await session.get(VideoSourceRecord, mission.video_source_id)
-        telemetry = await session.get(TelemetrySourceRecord, mission.telemetry_source_id)
-        if video is None or telemetry is None:
+        recording = mission.context_snapshot.get("recording")
+        video = await session.get(VideoSourceRecord, mission.video_source_id) if mission.video_source_id else None
+        telemetry = await session.get(TelemetrySourceRecord, mission.telemetry_source_id) if mission.telemetry_source_id else None
+        if not recording and video is not None and video.mode == "local":
+            raise MissionError("offline Mission has no frozen recording clock", code="recording_preflight_failed")
+        if not recording and (video is None or telemetry is None):
             raise MissionError("mission source snapshot cannot be resolved", code="source_missing")
+        source_profile_id = mission.context_snapshot.get("source_profile_id") or (video.profile_id if video else None)
+        if recording:
+            telemetry_params = {
+                "video_src": recording["video"]["path"],
+                "telemetry_source": recording["telemetry_source"],
+                "telemetry_file_path": recording["telemetry"]["path"] if recording["telemetry"] else None,
+                "telemetry_time_offset_sec": recording["telemetry_time_offset_sec"],
+                "telemetry_sync_tolerance_sec": recording["telemetry_sync_tolerance_sec"],
+                "telemetry_camera_lens_policy": recording["telemetry_camera_lens_policy"],
+                "recording": recording,
+            }
+        else:
+            telemetry_params = {
+                "video_src": video.location,
+                "telemetry_source": telemetry.source_type,
+                "telemetry_file_path": telemetry.location if telemetry.mode == "local" else None,
+                "telemetry_time_offset_sec": (telemetry.config or {}).get("time_offset_sec", 0.0),
+                "telemetry_sync_tolerance_sec": (telemetry.config or {}).get("sync_tolerance_sec", 0.5),
+                "telemetry_camera_lens_policy": (telemetry.config or {}).get("camera_lens_policy", "standard_wide_1x"),
+            }
+        snapshot = mission.context_snapshot
+        features = snapshot.get("detection_features")
+        if features is None:
+            # Older Mission records carry their map and rule selection in the snapshot.
+            features = settings.detection_features()
+            features["road"] |= bool(snapshot.get("road_context") or (snapshot.get("road_context_selection") or {}).get("map_version_id"))
+            features["enforcement"] |= bool((snapshot.get("enforcement_snapshot") or {}).get("rules"))
         context = None
-        if mission.road_data_version and mission.road_data_version != "unverified":
+        if features["road"] and settings.road_features_enabled and mission.road_data_version and mission.road_data_version != "unverified":
             try:
                 selection = mission.context_snapshot.get("road_context_selection") or {}
                 context = await self._road_context.get(
@@ -962,26 +1187,29 @@ class MissionOrchestrator:
             and context.runtime_map_bundle
             else None
         )
-        enforcement_result = await session.execute(
-            select(EnforcementRule, EnforcementZone)
-            .join(EnforcementZone, EnforcementRule.zone_id == EnforcementZone.id)
-            .where(EnforcementRule.status == "candidate", EnforcementZone.status == "candidate")
-        )
-        rows = enforcement_result.all() if hasattr(enforcement_result, "all") else []
-        zones = {}
-        rules = []
-        for rule, zone in rows:
-            zones[zone.id] = {
-                "id": zone.id, "version": f"candidate-r{zone.revision}",
-                "geometry": zone.geometry, "coordinate_system": zone.coordinate_system,
-            }
-            rules.append({
-                "id": rule.id, "version": f"candidate-r{rule.revision}", "zone_id": zone.id,
-                "clue_type": rule.clue_type, "definition": rule.definition,
-            })
-        enforcement_snapshot = {"zones": list(zones.values()), "rules": rules}
+        enforcement_snapshot = snapshot.get("enforcement_snapshot") if features["enforcement"] else None
+        if features["enforcement"] and enforcement_snapshot is None:
+            enforcement_result = await session.execute(
+                select(EnforcementRule, EnforcementZone)
+                .join(EnforcementZone, EnforcementRule.zone_id == EnforcementZone.id)
+                .where(EnforcementRule.status == "candidate", EnforcementZone.status == "candidate")
+            )
+            rows = enforcement_result.all() if hasattr(enforcement_result, "all") else []
+            zones = {}
+            rules = []
+            for rule, zone in rows:
+                zones[zone.id] = {
+                    "id": zone.id, "version": f"candidate-r{zone.revision}",
+                    "geometry": zone.geometry, "coordinate_system": zone.coordinate_system,
+                }
+                rules.append({
+                    "id": rule.id, "version": f"candidate-r{rule.revision}", "zone_id": zone.id,
+                    "clue_type": rule.clue_type, "definition": rule.definition,
+                })
+            enforcement_snapshot = {"zones": list(zones.values()), "rules": rules}
         mission.context_snapshot = {
             **mission.context_snapshot,
+            "detection_features": features,
             **(
                 {
                     "road_context": {
@@ -996,27 +1224,21 @@ class MissionOrchestrator:
                 if context is not None
                 else {}
             ),
-            "source_profile_id": video.profile_id,
+            "source_profile_id": source_profile_id,
             "enforcement_snapshot": enforcement_snapshot,
         }
         return {
             "drone_id": mission.drone_id, "intersection_id": mission.inter_id,
-            "video_src": video.location,
-            "telemetry_source": telemetry.source_type,
-            "telemetry_file_path": telemetry.location if telemetry.mode == "local" else None,
-            "telemetry_time_offset_sec": (telemetry.config or {}).get("time_offset_sec", 0.0),
-            "telemetry_sync_tolerance_sec": (telemetry.config or {}).get("sync_tolerance_sec", 0.5),
-            "telemetry_camera_lens_policy": (telemetry.config or {}).get(
-                "camera_lens_policy", "standard_wide_1x"
-            ),
+            **telemetry_params,
             "mission_id": mission.id,
-            "source_profile_id": video.profile_id,
+            "source_profile_id": source_profile_id,
             "inter_id": mission.inter_id,
             "road_data_version": (
                 context.road_data_version if runtime_map_bundle else mission.road_data_version
             ),
             "road_context_status": "complete" if runtime_map_bundle else "missing",
             "quality_status": context.quality_status if runtime_map_bundle else "degraded",
+            "detection_features": features,
             "runtime_map_bundle": runtime_map_bundle,
             "enforcement_snapshot": enforcement_snapshot,
             "tracking_profile": mission.context_snapshot.get(
@@ -1108,6 +1330,7 @@ class MissionOrchestrator:
             road_data_version=plan.road_data_version, scheduled_start_at=occurrence.start_at,
             scheduled_end_at=occurrence.end_at, status=status, reason_code=reason,
             context_snapshot={
+                "detection_features": settings.detection_features(),
                 "flight_plan_revision": plan.revision,
                 "ai_mode": plan.ai_mode,
                 "tracking_profile": plan.tracking_profile,
@@ -1206,6 +1429,7 @@ class MissionOrchestrator:
             "inter_id": row.inter_id, "road_data_version": row.road_data_version,
             "scheduled_start_at": row.scheduled_start_at, "scheduled_end_at": row.scheduled_end_at,
             "actual_start_at": row.actual_start_at, "actual_end_at": row.actual_end_at,
+            "superseded_at": row.superseded_at,
             "status": row.status, "reason_code": row.reason_code,
             "error_message": row.error_message, "pipeline_id": row.pipeline_id,
             "pipeline": {

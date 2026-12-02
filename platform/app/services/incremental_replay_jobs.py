@@ -9,6 +9,8 @@ from datetime import UTC, datetime, timedelta
 from sqlalchemy import Integer, cast, delete, func, select, update
 from sqlalchemy.orm import aliased
 
+from app.services.recording_results import recording_write_lock
+
 from app.models.replay_v2 import (
     ReplayV2DirtyWindow as Dirty,
 )
@@ -204,6 +206,7 @@ class IncrementalReplayJobs:
     async def apply_relation(self, key):
         async with self.sessions() as session:
             async with session.begin():
+                await recording_write_lock(session)
                 relation = await session.get(Relation, key)
                 if relation is None or relation.state != "pending":
                     return
@@ -301,6 +304,7 @@ class IncrementalReplayJobs:
     async def process_window(self, mission_id, window):
         async with self.sessions() as session:
             async with session.begin():
+                await recording_write_lock(session)
                 # Common lock order with ingestion: Mission, then job. Never invert.
                 mission = await session.scalar(
                     select(Mission).where(Mission.id == mission_id).with_for_update()
@@ -445,7 +449,7 @@ class IncrementalReplayJobs:
             else func.timezone("UTC", metric.window_start)
         )
         day = (func.extract("dow", stamp) + 6) % 7
-        step = func.extract("hour", stamp) * 12 + cast(func.extract("minute", stamp) / 5, Integer)
+        step = func.extract("hour", stamp) * 12 + cast(func.floor(func.extract("minute", stamp) / 5), Integer)
         weekday = window.weekday()
         slot = window.hour * 12 + window.minute // 5
         averages = (

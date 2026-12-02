@@ -27,7 +27,7 @@ def test_matches_bbox_ground_contact_to_lane(monkeypatch):
     track.current_position_enu_m = [5.0, 8.0]
     previous_gcj02 = enu_to_gcj02(4.0, 8.0, bundle["anchor_gcj02"])
     current_gcj02 = enu_to_gcj02(5.0, 8.0, bundle["anchor_gcj02"])
-    track.trajectory_gcj02 = [previous_gcj02, current_gcj02]
+    track.trajectory_gcj02 = [None, previous_gcj02, None, current_gcj02]
     track.position_history_enu_m = [[4.0, 8.0, 0.0], [5.0, 8.0, 1.0]]
     track.heading_angle = 17.5
     track.movement_key = "vision:left"
@@ -44,6 +44,8 @@ def test_matches_bbox_ground_contact_to_lane(monkeypatch):
     assert track.trajectory_gcj02[-1] == current_gcj02
     assert track.heading_angle == 17.5
     assert result.map_version_id == "CMV-1"
+    assert node._match(22.5, 5.0, None, None)[0]["local_lane_id"] == "east-1"
+    assert node._match(22.51, 5.0, None, None) is None
 
 
 def test_lane_matching_ignores_source_visual_registration_matrices(monkeypatch):

@@ -115,6 +115,7 @@ def main():
             (target / name).chmod(0o755)
         (target / 'host-platform').unlink()
         shutil.copy2(args.readme or ROOT / 'docs/NATIVE_DEPLOYMENT.md', target / 'README.md')
+        shutil.copy2(ROOT / 'docs/HIGHGO_MIGRATION_20261202.md', target / 'HIGHGO_MIGRATION.md')
         shutil.copy2(ROOT / 'docs/FOUR_PROCESS_SAMPLING_20261103.md', target / 'FOUR_PROCESS_SAMPLING.md')
         wrapper = target / 'bin/python3'
         wrapper.write_text(wrapper.read_text().replace('export PATH=', 'export TRAFFIC_NATIVE_PYTHON="$root/bin/python3"\nexport OMP_PROC_BIND=false\nexport PIPELINE_EGRESS_ENABLED="${PIPELINE_EGRESS_ENABLED:-true}"\nexport HISTORY_SAMPLING_ENABLED="${HISTORY_SAMPLING_ENABLED:-true}"\nexport PATH='))

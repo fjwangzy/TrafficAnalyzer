@@ -138,8 +138,7 @@ def test_acceptance_topics_use_the_bounded_local_retention_contract(monkeypatch)
         "retention.bytes": "268435456",
         "cleanup.policy": "delete",
     }
-    assert altered[0].name == "uav_statistics"
-    assert altered[0].configs == created[0].topic_configs
+    assert altered == []  # Existing shared topic policies are never rewritten.
 
 
 def test_acceptance_requires_actual_and_typical_dws_and_road_grains_when_verified():

@@ -23,7 +23,7 @@ pipeline:
   show_in_web: True  # 在Web界面（Flask）中显示视频流处理结果，而不是使用cv2.imshow
   send_info_kafka: True  # 是否将信息发送到Kafka
 
-# Production enables these through the native release environment. Mac defaults stay unchanged.
+# Production and native macOS Platform enable sampling for new four-worker tasks.
 history_sampling:
   enabled: ${oc.decode:${oc.env:HISTORY_SAMPLING_ENABLED,false}}
   enu_error_m: 0.2
@@ -102,8 +102,20 @@ tracking_shadow:
   report_path: ${oc.env:TRACKING_SHADOW_REPORT,output/tracking-shadow.jsonl}
 
 # 只使用同一参考系的车辆原始轨迹线；不依赖车道几何。ENU 不可用时仅允许悬停像素轨迹降级判定。
-lane_change_detection:
+# Independent from ROAD_FEATURES_ENABLED and Runtime Road Map Bundle.
+trajectory_lane_inference:
   enabled: true
+  history_window_sec: 20.0
+  max_history_points: 512
+  max_observation_gap_sec: 2.0
+  stable_window_sec: 2.0
+  merge_distance_m: 1.0
+  merge_distance_px: 6.0
+  max_heading_difference_deg: 15.0
+  max_lanes: 128
+
+lane_change_detection:
+  enabled: ${oc.decode:${oc.env:LANE_CHANGE_DETECTION_ENABLED,false}}
   stable_window_sec: 2.0
   min_lateral_displacement_m: 2.0
   min_lateral_displacement_px: 12.0
@@ -112,11 +124,20 @@ lane_change_detection:
 
 # Platform 在 Mission 启动时注入已冻结的 ENU 区域与候选规则。默认空集合不产生执法线索。
 enforcement_detection:
-  enabled: true
+  default_alert_level: warning  # 技术候选预警等级，可按候选规则覆盖
+  min_vehicle_class_confidence: 0.8
+  enabled: ${oc.decode:${oc.env:ENFORCEMENT_DETECTION_ENABLED,false}}
   zones: []
   rules: []
 
+analytics_schedule:
+  state_interval_frames: ${oc.decode:${oc.env:ANALYTICS_STATE_INTERVAL_FRAMES,1}}
+  speed_interval_frames: ${oc.decode:${oc.env:ANALYTICS_SPEED_INTERVAL_FRAMES,1}}
+  conflict_interval_frames: ${oc.decode:${oc.env:ANALYTICS_CONFLICT_INTERVAL_FRAMES,1}}
+
 flight_motion:
+  compensation_policy: ${oc.env:FLIGHT_COMPENSATION_POLICY,always_visual}
+  telemetry_stale_sec: 0.5
   hover_confirm_sec: 15.0
   hover_enter_speed_mps: 1.0
   hover_exit_speed_mps: 1.5
@@ -346,7 +367,7 @@ conflict_detection:
   algorithm_version: "tcc-path-intersection/v2"
 
 geojson_export:
-  enabled: true                      # 启用 BEV 轨迹 GeoJSON 导出
+  enabled: false                     # 在线导出退役；改为Platform从PG按需导出
   output_dir: "${oc.env:GEOJSON_OUTPUT_DIR,output}"  # Compose 使用持久卷；本地保持 output
   filename: null                     # null=自动生成带时间戳文件名
   export_interval_sec: 0             # 定期导出间隔(秒)，0=仅流结束时导出

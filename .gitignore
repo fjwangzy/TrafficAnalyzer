@@ -17,6 +17,7 @@ web.py
 !deploy/highgo-reference/tools/highgo-portable/k8s-highgo-env.example.yaml
 test.ipynb
 .env
+.env.rustfs
 secrets.txt
 services/pg_data_wh
 services/triton
@@ -42,6 +43,7 @@ test_videos/mp4**
 
 # Private production parameters and generated release artifacts.
 configs/yao.txt
+configs/RustFS.txt
 configs/*.env
 deploy/intranet/*.env
 deploy/intranet/highgo-driver/
@@ -50,7 +52,13 @@ dist/
 **/*.zip
 output/**
 deploy/highgo**
+!deploy/highgo-migration/
+!deploy/highgo-migration/*.py
+!deploy/highgo-migration/traffic-db
+!deploy/highgo-migration/runtime-python
 
 # CMake build output for the yolo inference service.
 req/optimize.md/yolo_inference_service/build/
 req/optimize.md/yolo_inference_service/src/*/build/
+
+./dist

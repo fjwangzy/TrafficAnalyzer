@@ -1,5 +1,9 @@
 # DATABASE_SCHEMA.md — TrafficAnalyzer 数据库结构
 
+## 2026-12-01 分析开关无DDL扩展
+
+复用既有sampling JSON保存可选lane_change_detection_enabled；全序列速度摘要、源点数和保留点含义不变。分析配置冻结在任务归档manifest中，恢复读取冻结值，历史文件和消息不批量改写。无需新增表、列或迁移，普通启动不DDL。
+
 ## 2026-11-03 轨迹采样v2（无DDL变更）
 
 沿用uav_replay_v2_track_events.sampling JSON存储版本化全序列摘要及几何采样策略；uav_replay_v2_track_points仅存保留点，source_point_count与retained_point_count分别保留原始数/保留数。五分钟均值/P85使用sampling中的完整速度频数，行为事实在抽稀前冻结，绝不按稀疏点分布重新加权。新任务aggregate计算版本为replay-v2-aggregate/v2；旧记录/旧统计不主动重算。没有新增表、列、迁移或生产自动初始化，依赖/双head门禁保持；Doris只读路网/态势及本机road9/MPS约束不变。
@@ -424,6 +428,7 @@ CREATE EXTENSION IF NOT EXISTS timescaledb;
 
 - `uav_video_sources` 接受 `rtsp/mp4`，`uav_telemetry_sources` 接受 `mqtt/srt/file`；其中 `srt` 固定指 DJI `.srt` 遥测字幕，`file` 固定指 DJI Cloud API JSON 导出，不是视频协议。
 - 实时配对为 `rtsp + mqtt`，本地配对为 `mp4 + srt/file`。API 可将成对记录聚合为 SourceProfile，但数据库只能有一套启用、默认和验证状态真源。
+- 视频目录扫描沿用上述源表及 `uav_drones.default_inter_id`。`uav_telemetry_sources.config.directory_scan` 保存匹配方法和待处理原因。缺少能唯一配对的遥测时 `location` 为空，成对来源以 `invalid`、禁用状态保存。再次扫描可更新扫描创建的待处理记录，保留 SourceProfile ID。无需数据库迁移。
 - RTSP/MQTT 凭据只保存 secret reference；服务器本地路径保存规范化值和 allowlist 根标识，禁止明文密码、任意路径和打开的流对象。
 - `uav_flight_plans` 至少保存 `drone_id/inter_id/road_data_version/video_source_id/telemetry_source_id/ai_mode/status/schedule_type/timezone/schedule_json/revision/enabled_at/retired_at`。`schedule_json` 的 schema 版本、CHECK 约束和索引须由 migration 冻结，不能存不可验证的任意 JSON。
 - `uav_missions` 至少保存 `flight_plan_id/trigger_type/scheduled_start_at/scheduled_end_at/actual_started_at/actual_ended_at/status/reason_code/error_summary/pipeline_id/parent_mission_id/retry_number` 以及设备、源、路网和计划快照。
@@ -707,3 +712,30 @@ Geo WKT原值使用现有 Shapely解码为GCJ-02/ENU，不要求PostGIS；不向
 ## 2026-11-04 增量轨迹后续工程验证
 
 运行期短窗口关系、按受影响窗口的分页聚合、源片段摘要对账、生产路网关闭四进程的ACK后历史裁剪、GeoJSON落盘导出及固定Topic显式初始化/只读检查已实现。Replay迁移head更新为20261104_rv2_0007，所有运行态需验证共享回执/Replay迁移。普通启动不DDL、不创建Topic；旧数据与旧Topic保留。验证范围、历史隔离清理事故和未完成的现场/故障验收详见[增量轨迹进度](INCREMENTAL_TRAJECTORIES_20261104.md)；完整包按2026.11.04.2验收候选交付，不宣称已达到现场30%FPS目标。
+
+## 2026-11-06 验收数据追加
+
+本轮不增加DDL：复用Replay maneuvers字符串kind、SurveyReport.payload的JSON增量字段及现有执法事实/审计表。本机验收采用ACCEPT-20261106外部任务/消息身份与稳定幂等键追加，保留原任务、数据和旧报告。阶段追踪及构造来源见req/确认版/整合版输出的验收追踪矩阵.csv、验收数据来源记录.csv；未执行用例不填通过。
+
+## 2026-11-13 模型输出扩展（无DDL）
+
+执法新增position/trajectory/alert_level存入既有uav_ai_events.payload，API投影platform_linkage使用实际delivery_status，不加外部回执假记录。换道前后车道/方向存入既有uav_replay_v2_maneuvers.evidence，匹配来源位于原始逐点quality；旧任务不批量改写。
+
+## 2026-11-13 轨迹车道推断（无DDL）
+
+推断前后车道、来源、置信评分和模型标识写入既有uav_replay_v2_maneuvers.evidence；正式matched_lane_key/Link不写入TL-*编号。模型私有状态按Mission保存于轨迹归档目录trajectory-lanes.json，参数/版本不一致时拒绝复用。既有任务/档案与数据保留，新增本机验证任务及构造来源另见output/trajectory-lanes-20261113/验收数据来源记录.csv。
+
+## 生产同机 PG 切换到瀚高（2026-12-02）
+
+`traffic-db` 使用当前原生应用的两套 Alembic 在 DBA 预建的瀚高 schema 生成普通应用表。生产同机 TimescaleDB 的业务逻辑行与序列续号单事务迁移，含 canonical 数据、Replay V2、inbox 和回执。Timescale 压缩/保留策略及扩展对象留在源库。完整行的指纹校验涵盖时间、标识和证据引用；每个版本表单独与当前包的 revision 核对。见 [操作与验证记录](HIGHGO_MIGRATION_20261202.md)。
+
+### RustFS 事件关键帧
+
+`uav_evidence_items.storage_backend` 新增 `rustfs_pending` 和 `rustfs` 值。前者指向已验证的本地待传对象，后者指向已从 RustFS 回读校验的归档对象。现有相对 `storage_key` 与 SHA-256 保留，RustFS 对象键在相对地址前加 `event-keyframes/v1/`。无新增 DDL。详见 [事件关键帧归档](EVENT_KEYFRAMES_RUSTFS_20261202.md)。
+
+
+## 2026-12-02 离线检测结果与拍摄时钟
+
+当前 canonical revision `20261202_0022` 在 `uav_missions` 增加 `recording_sha256` 与 `superseded_at`，部分唯一索引约束当前 Mission。历史事件使用退役时刻或 Replay V2 的 superseded 状态保留证据引用。显式 `init-db` 只升级结构，数据去重须审查清单后执行。
+
+详见 [运行与验收记录](OFFLINE_RECORDING_RESULTS_20261202.md)。

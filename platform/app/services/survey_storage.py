@@ -74,10 +74,16 @@ class ContentAddressedStore:
         destination = self._destination(digest)
         destination.parent.mkdir(parents=True, exist_ok=True)
         if not destination.exists():
-            temporary = destination.with_suffix(".tmp")
-            temporary.write_bytes(data)
-            temporary.replace(destination)
-            destination.chmod(0o440)
+            temporary = destination.with_name(f".{digest}.{uuid.uuid4().hex}.tmp")
+            try:
+                with temporary.open("xb") as handle:
+                    handle.write(data)
+                    handle.flush()
+                    os.fsync(handle.fileno())
+                temporary.chmod(0o440)
+                temporary.replace(destination)
+            finally:
+                temporary.unlink(missing_ok=True)
         return StoredObject(f"objects/{digest[:2]}/{digest}", digest, len(data), destination)
 
     def ingest_fileobj(self, source, max_bytes: int) -> StoredObject:

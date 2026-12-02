@@ -359,11 +359,14 @@ def compact_journey(journey, *, time_basis, policy=None, event_windows=()):
     kept = [points[i] for i in indices]
     journey["points"] = kept
     journey["retained_point_count"] = len(kept)
+    lane_change_enabled = journey.get("sampling", {}).get("lane_change_detection_enabled")
     journey["sampling"] = {
         "algorithm_version": VERSION,
         "geometry_compacted": enabled,
         **policy_from_config(policy or {}),
         "full_sequence_summary": summary,
     }
+    if lane_change_enabled is not None:
+        journey["sampling"]["lane_change_detection_enabled"] = lane_change_enabled
     validate_summary(journey["sampling"], source_count=journey["source_point_count"])
     return journey

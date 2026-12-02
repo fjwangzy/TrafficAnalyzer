@@ -33,6 +33,9 @@ class _FakeOrchestrator:
     async def list_missions(self, status=None):
         return [{"id": "MSN-1", "status": status or "running"}]
 
+    async def scan_sources(self):
+        return {"scanned": 1, "registered": 1, "updated": 0, "unchanged": 0, "pending": 0, "items": []}
+
     async def get_mission(self, mission_id):
         return {"id": mission_id, "status": "running"}
 
@@ -135,6 +138,22 @@ class MissionsApiTest(unittest.TestCase):
         app.include_router(drones.router, prefix="/api/v1")
         response = TestClient(app).post("/api/v1/missions/MSN-1/stop", json={"reason": "test"})
         self.assertEqual(response.status_code, 403)
+
+    def test_directory_scan_requires_admin(self):
+        app = FastAPI()
+        app.state.mission_orchestrator = self.orchestrator
+        app.include_router(drones.router, prefix="/api/v1")
+
+        @app.middleware("http")
+        async def identity(request, call_next):
+            request.state.user = {"sub": "1", "role": request.headers.get("x-test-role", "operator")}
+            return await call_next(request)
+
+        client = TestClient(app)
+        assert client.post("/api/v1/sources/scan").status_code == 403
+        result = client.post("/api/v1/sources/scan", headers={"x-test-role": "admin"})
+        assert result.status_code == 200
+        assert result.json()["registered"] == 1
 
     def test_stop_mission_keeps_mission_and_pipeline_status_separate(self):
         response = self.client.post("/api/v1/missions/MSN-1/stop", json={"reason": "source maintenance"})

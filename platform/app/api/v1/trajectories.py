@@ -1,5 +1,7 @@
 """Trajectory API endpoints."""
+import math
 from datetime import datetime
+from typing import Annotated, Literal
 
 from fastapi import APIRouter, HTTPException, Query, Request
 from pydantic import BaseModel, Field
@@ -7,6 +9,41 @@ from pydantic import BaseModel, Field
 from app.services.metric_store import MessageIdentityConflict, MetricContractError
 
 router = APIRouter(prefix="/trajectories", tags=["trajectories"])
+
+
+@router.get("/{intersection_id}/export.geojson")
+async def export_trajectory_geojson(
+    intersection_id: str,
+    request: Request,
+    mission_id: str = Query(..., min_length=1, max_length=80),
+    dataset: Literal["replay_v2", "canonical"] = "replay_v2",
+):
+    """Export a consistent snapshot of committed PG points, never worker files."""
+    import hashlib
+    from starlette.background import BackgroundTask
+    from starlette.responses import StreamingResponse
+
+    if not getattr(request.state, "user", None):
+        raise HTTPException(status_code=401, detail="Authentication required")
+    service = getattr(request.app.state, "trajectory_geojson", None)
+    if service is None:
+        raise HTTPException(status_code=503, detail="Trajectory export unavailable")
+    try:
+        output = await service.export(intersection_id, mission_id, dataset)
+    except LookupError as exc:
+        raise HTTPException(status_code=404, detail=str(exc)) from exc
+
+    def chunks():
+        try:
+            while block := output.read(65536):
+                yield block
+        finally:
+            output.close()
+
+    filename = "trajectories-gcj02-" + hashlib.sha256(mission_id.encode()).hexdigest()[:12] + ".geojson"
+    return StreamingResponse(chunks(), media_type="application/geo+json",
+        headers={"Content-Disposition": f'attachment; filename="{filename}"', "Cache-Control": "no-store"},
+        background=BackgroundTask(output.close))
 
 
 class ConflictReviewRequest(BaseModel):
@@ -54,11 +91,19 @@ async def get_trajectory_replay(
     yolo_class_id: int | None = None,
     turn_behavior: str | None = None,
     movement_key: str | None = None,
+    window_start_sec: Annotated[float | None, Query(ge=0, allow_inf_nan=False)] = None,
 ):
     """Return event-faithful points on one sealed Mission-relative clock."""
     repository = getattr(request.app.state, "replay_repository", None)
     if repository is None:
         raise HTTPException(status_code=503, detail="ReplayRepository unavailable")
+    options = {}
+    if not math.isfinite(cursor_sec * 1000):
+        raise HTTPException(status_code=422, detail="cursor_sec must be finite")
+    if window_start_sec is not None:
+        if not math.isfinite(window_start_sec * 1000) or not 0 <= window_start_sec <= cursor_sec:
+            raise HTTPException(status_code=422, detail="window_start_sec must be finite and between zero and cursor_sec")
+        options["window_start_ms"] = round(window_start_sec * 1000)
     try:
         return await repository.replay(
             intersection_id,
@@ -73,6 +118,7 @@ async def get_trajectory_replay(
             yolo_class_id=yolo_class_id,
             turn_behavior=turn_behavior,
             movement_key=movement_key,
+            **options,
         )
     except LookupError as exc:
         raise HTTPException(status_code=404, detail=str(exc)) from exc
@@ -279,7 +325,7 @@ async def get_lane_change_heatmap(
     tracks = await metric_store.query_tracks(intersection_id, period, 2000) if metric_store else []
     changes = []
     for track in tracks:
-        for change in track.get("lane_changes") or []:
-            if isinstance(change, dict):
-                changes.append(change)
+        for change in track.get("maneuvers") or []:
+            if isinstance(change, dict) and change.get("kind") == "lane_change":
+                changes.append({**change, "track_id": track.get("track_id")})
     return changes

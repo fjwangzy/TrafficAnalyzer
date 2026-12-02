@@ -24,6 +24,7 @@ from app.schemas.enforcement import (
     ZoneCreate,
     ZoneUpdate,
 )
+from app.services.event_keyframe_archive import archive_reference_fields
 
 SOURCE_SYSTEM = "uav_traffic_analyzer_ai"
 
@@ -103,6 +104,17 @@ class EnforcementService:
             "radar_metadata": clue.radar_metadata, "fused_speed_kmh": clue.fused_speed_kmh,
             "fusion_method": clue.fusion_method, "evidence_package_id": clue.evidence_package_id,
             "evidence_integrity_status": clue.evidence_integrity_status,
+            "position": event.payload.get("position"),
+            "trajectory": event.payload.get("trajectory"),
+            "alert_level": event.payload.get("alert_level"),
+            "platform_linkage": {
+                "status": event.delivery_status,
+                "source_event_id": event.source_event_id,
+                "event_id": event.id,
+                "target_system": None,
+                "external_event_id": None,
+                "reason": "平台对接及审批尚未配置" if event.delivery_status == "blocked" else None,
+            },
             "evidence_count": evidence_count,
             "validation_fixture": bool(event.payload.get("validation_fixture")),
             "legal_status": "not_a_violation_determination",
@@ -215,6 +227,10 @@ class EnforcementService:
 
     async def ingest_clue(self, body: ClueIngest, actor_id: int | None) -> dict:
         payload = body.model_dump(mode="json")
+        # Preserve the pre-extension hash for existing identities with no new output.
+        for key in ("position", "trajectory", "alert_level"):
+            if payload[key] is None:
+                payload.pop(key)
         payload_hash = _hash(payload)
         async with self._session_factory() as session:
             existing = (await session.execute(select(AiEvent).where(
@@ -281,7 +297,7 @@ class EnforcementService:
 
     async def list_clues(self, review_status: str | None = None, clue_type: str | None = None) -> list[dict]:
         async with self._session_factory() as session:
-            statement = select(AiEvent, EnforcementClue).join(EnforcementClue, EnforcementClue.event_id == AiEvent.id).where(AiEvent.event_type == "enforcement_clue")
+            statement = select(AiEvent, EnforcementClue).where(AiEvent.superseded_at.is_(None)).join(EnforcementClue, EnforcementClue.event_id == AiEvent.id).where(AiEvent.event_type == "enforcement_clue")
             if review_status:
                 statement = statement.where(AiEvent.review_status == review_status)
             if clue_type:
@@ -308,12 +324,14 @@ class EnforcementService:
                     "id": item.id, "kind": item.kind, "storage_key": item.storage_key,
                     "sha256": item.sha256, "media_type": item.media_type,
                     "size_bytes": item.size_bytes, "metadata": item.item_metadata,
+                    "url": f"/api/v1/survey-evidence/{item.id}/content",
+                    **archive_reference_fields(item),
                 } for item in evidence]
             return {**self._clue(event, clue, len(items)), "evidence": items}
 
     async def review_clue(self, event_id: str, body: ClueReview, actor_id: int | None) -> dict:
         async with self._session_factory() as session:
-            event = (await session.execute(select(AiEvent).where(AiEvent.id == event_id, AiEvent.event_type == "enforcement_clue").with_for_update())).scalar_one_or_none()
+            event = (await session.execute(select(AiEvent).where(AiEvent.id == event_id, AiEvent.event_type == "enforcement_clue", AiEvent.superseded_at.is_(None)).with_for_update())).scalar_one_or_none()
             clue = await session.get(EnforcementClue, event_id) if event else None
             if event is None or clue is None:
                 raise EnforcementError(404, "clue_not_found", "AI 执法线索不存在")

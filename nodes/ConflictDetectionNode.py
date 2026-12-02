@@ -1,3 +1,4 @@
+from utils_local.analytics_schedule import analysis_due
 import logging
 import math
 import os
@@ -98,6 +99,11 @@ class ConflictDetectionNode:
     @profile_time
     def process(self, frame_element: FrameElement) -> FrameElement:
         if isinstance(frame_element, VideoEndBreakElement):
+            return frame_element
+
+        if not analysis_due(frame_element, "conflict"):
+            frame_element.conflict_events = []
+            frame_element.tcc_diagnostics = {"enabled": bool(self.enabled), "status": "skipped_by_schedule", "events_emitted": 0}
             return frame_element
 
         diagnostics = {

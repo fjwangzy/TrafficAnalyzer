@@ -445,7 +445,7 @@ class GroundTrajectoryTrackerNode:
         tracks = self.tracker.update(
             detections,
             xyxy=True,
-            camera_warp=warp,
+            camera_warp=None if (getattr(frame_element, "motion_policy", None) or {}).get("compensation_disabled") else warp,
             timestamp=timestamp,
         )
         shadow_comparison = None
@@ -483,7 +483,7 @@ class GroundTrajectoryTrackerNode:
         frame_element.tracking_diagnostics = {
             "tracking_method": self.tracking_method,
             "association_stage": "pre_georeference_image_only",
-            "camera_motion_compensated": warp is not None,
+            "camera_motion_compensated": warp is not None and not (getattr(frame_element, "motion_policy", None) or {}).get("compensation_disabled", False),
             "association_count": len(tracks),
             "mahalanobis_gate": dict(
                 self.tracker.last_association_diagnostics

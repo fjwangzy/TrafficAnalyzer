@@ -4,12 +4,14 @@
 
 ## 当前数据边界
 
-- 实时监测左侧不显示来源健康卡片；右侧 BEV 下直接展示近期事件与证据复核，不再提供场景策略板块。
+- 实时监测右侧 BEV 下展示近期事件与证据复核。场景策略由运行时配置控制，Vite 开发态默认开启，生产默认关闭。
 
-- 真实模块：`/login`、`/monitoring`、`/admin/calibration`、`/admin/system`。
+- 真实模块：`/login`、`/monitoring`、`/enforcement`、`/admin/calibration`、`/admin/system`。
 - 真实数据来源：Platform `/api/v1`、`/ws/realtime`，以及 Pipeline/Mission 登记的检测器 `video_stream_url` MJPEG 直连。
-- 其余工作台、轨迹研判、AI 事件、事故测绘、执法线索、飞行任务和集成交付页面暂时保留契约化模拟数据。
-- 四个真实模块请求失败时只显示 `loading/empty/stale/error/unauthorized`，不回退模拟数据。
+- 其余工作台、轨迹研判、AI 事件、事故测绘、飞行任务和集成交付页面暂时保留契约化模拟数据。
+- 真实模块请求失败时显示相应的 `loading/empty/stale/error/unauthorized` 状态。
+- 执法线索列表显示位置、轨迹坐标系与点数、告警等级和平台联动状态。选择线索后可展开逐点坐标、源时间和坐标缺口，并查看目标平台、事件标识、外部回执及联动受阻原因。历史线索缺少检测输出时显示对应的空值状态。
+- 执法详情底栏提供「提交联动平台」入口。平台对接和审批尚未配置时，联动状态显示「待提交」，管理员点击入口可查看具体原因。
 - 数据架构遵循 ADR-019：目标数据库为 PostgreSQL `road9` + TimescaleDB，内部 Topic、消息类型和 WebSocket channel 使用 `uav_` 前缀；当前未完成改名的数据链路由实时消息适配器双识别。
 
 ## 正式路由
@@ -56,6 +58,8 @@ npm run dev
 `deploy/intranet/compose.yaml` 固定 `MAP_PROVIDER=minemap`，使用四维图新 MineMap；
 生产入口生成自己的 runtime-config，不随本地 `.env` 切换。
 高德默认深色；浏览器使用栅格渲染时仅基础瓦片应用深色调色，路况与业务覆盖物保持原色。
+
+生产如需显示「场景策略」，在部署根目录 `.env` 设置 `MONITORING_STRATEGY_ENABLED=true`，按现有部署入口重新创建 Console 容器后刷新页面。未设置或设置为 `false` 时，BEV 下方直接展示近期事件。Vite 开发态可在 `public/runtime-config.js` 中用布尔值 `monitoringStrategyEnabled` 覆盖默认值。
 
 Vite 只代理 `/api` 和 `/ws` 到 `http://localhost:8000`。监控屏和无人机屏直接使用 Platform 返回的 `video_stream_url`，本机默认为检测器 `http://127.0.0.1:{video_port}/video`；UAT/生产需配置浏览器可达的 HTTPS 地址模板。
 

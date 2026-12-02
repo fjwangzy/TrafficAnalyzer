@@ -16,6 +16,8 @@ class TrackElement:
         # ── 新增：速度 ──
         self.position_history: list[tuple[float, float, float]] = []  # [(cx, cy, timestamp)] 最近N帧
         self.position_history_enu_m: list[tuple[float, float, float]] = []
+        self.speed_computed_at: float | None = None
+        self.state_computed_at: float | None = None
         self.velocity_ms = None  # np.ndarray[easting,northing]，世界坐标速度向量（m/s）
         self.speed_kmh: float | None = None  # 当前瞬时车速；无可信世界事实时为空
         self.avg_speed_kmh: float | None = None  # EMA平滑车速

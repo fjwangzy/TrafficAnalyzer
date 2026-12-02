@@ -1,5 +1,8 @@
 """Pipeline adapter for image-only background camera-motion estimation."""
 
+import numpy as np
+from utils_local.flight_policy import FlightModePolicy
+
 from elements.FrameElement import FrameElement
 from elements.VideoEndBreakElement import VideoEndBreakElement
 from utils_local.image_motion import ImageMotionEstimator, ImageMotionObservation
@@ -10,6 +13,7 @@ class ImageMotionEstimationNode:
     """Attach a visual previous-to-current warp without reading geographic state."""
 
     def __init__(self, config: dict) -> None:
+        self._mode = FlightModePolicy(config)
         quality = config.get("geo_reference", {})
         tracking = config.get("tracking_node", {})
         self._estimator = ImageMotionEstimator(
@@ -33,11 +37,17 @@ class ImageMotionEstimationNode:
             "ImageMotionEstimationNode | invalid input "
             f"{type(frame_element)}"
         )
+        self._mode.apply(frame_element)
         boxes = tuple(
             tuple(float(value) for value in box[:4])
             for box in (frame_element.detected_xyxy or [])
             if len(box) >= 4
         )
+        if frame_element.motion_policy["compensation_disabled"]:
+            self._estimator.prime(ImageMotionObservation(timestamp_sec=float(frame_element.timestamp), frame_num=int(frame_element.frame_num), frame_bgr=frame_element.frame, detected_xyxy=boxes))
+            frame_element.camera_motion_warp = np.eye(3)
+            frame_element.visual_motion_quality = {"status": "skipped_verified_hover", "feature_count": 0, "reasons": ["telemetry_pose_policy"]}
+            return frame_element
         snapshot = self._estimator.observe(
             ImageMotionObservation(
                 timestamp_sec=float(frame_element.timestamp),

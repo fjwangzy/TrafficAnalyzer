@@ -5,6 +5,7 @@ late completion can delay a relation, never the publication of original segments
 """
 
 from contextlib import contextmanager
+from functools import lru_cache
 import json
 import logging
 import sqlite3
@@ -24,6 +25,9 @@ class StreamingRelations:
         self.path.parent.mkdir(parents=True, exist_ok=True)
         self.wake, self.stopping = threading.Event(), threading.Event()
         self.thread, self.error = None, None
+        # Window neighbours recur in forward and reverse lookups. Key by the
+        # stored bytes so a later descriptor update cannot hit a stale entry.
+        self._decode_candidate = lru_cache(maxsize=128)(json.loads)
         with self.db() as db:
             db.executescript("""
                 CREATE TABLE IF NOT EXISTS tracks (
@@ -132,8 +136,7 @@ class StreamingRelations:
             )
         self.wake.set()
 
-    @staticmethod
-    def best(db, descriptor, direction):
+    def best(self, db, descriptor, direction):
         if direction == "successor":
             end = descriptor["trajectory_timestamps_sec"][-1]
             rows = db.execute(
@@ -148,7 +151,7 @@ class StreamingRelations:
             )
         best = []
         for key, raw in rows:
-            other = json.loads(raw)
+            other = self._decode_candidate(raw)
             evidence = (
                 _merge_candidate(descriptor, other)
                 if direction == "successor"

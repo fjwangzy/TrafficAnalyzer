@@ -2,6 +2,10 @@
 set -eu
 runtime_config_path=${CONSOLE_RUNTIME_CONFIG_PATH:-/opt/traffic-console/html/runtime-config.js}
 export ROAD_FEATURES_ENABLED="${ROAD_FEATURES_ENABLED:-true}"
+case "${MONITORING_STRATEGY_ENABLED:-false}" in
+  true) export MONITORING_STRATEGY_ENABLED=true ;;
+  *) export MONITORING_STRATEGY_ENABLED=false ;;
+esac
 
 export MAP_DISABLED="${MAP_DISABLED:-false}"
 export MAP_PROVIDER="${MAP_PROVIDER:-amap}"
@@ -36,7 +40,7 @@ if [ "$MAP_PROVIDER" = minemap ]; then
     /etc/nginx/conf.d/default.conf > /etc/nginx/conf.d/default.conf.tmp
   mv /etc/nginx/conf.d/default.conf.tmp /etc/nginx/conf.d/default.conf
 fi
-envsubst '${AMAP_JS_API_KEY} ${AMAP_SECURITY_JS_CODE} ${MAP_DISABLED} ${MAP_PROVIDER} ${MINEMAP_DOMAIN} ${MINEMAP_KEY} ${MINEMAP_SOLUTION} ${ROAD_FEATURES_ENABLED} ${MINEMAP_SDK_BASE_URL} ${MINEMAP_SERVICE_URL} ${MINEMAP_SERVER_DOMAIN} ${MINEMAP_STYLE_URL}' \
+envsubst '${AMAP_JS_API_KEY} ${AMAP_SECURITY_JS_CODE} ${MAP_DISABLED} ${MAP_PROVIDER} ${MINEMAP_DOMAIN} ${MINEMAP_KEY} ${MINEMAP_SOLUTION} ${ROAD_FEATURES_ENABLED} ${MONITORING_STRATEGY_ENABLED} ${MINEMAP_SDK_BASE_URL} ${MINEMAP_SERVICE_URL} ${MINEMAP_SERVER_DOMAIN} ${MINEMAP_STYLE_URL}' \
   < /opt/traffic-console/html/runtime-config.template.js \
   > "$runtime_config_path"
 

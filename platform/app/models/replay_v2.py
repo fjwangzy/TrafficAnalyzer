@@ -24,6 +24,13 @@ from sqlalchemy.orm import Mapped, mapped_column
 from app.core.database import Base
 
 
+def replay_time_quality(algorithm_versions: dict | None) -> str:
+    semantics = (algorithm_versions or {}).get("source_time_semantics")
+    return {"event_time": "verified", "reconstructed": "reconstructed"}.get(
+        semantics, "ingest_only"
+    )
+
+
 class ReplayV2Mission(Base):
     __tablename__ = "uav_replay_v2_missions"
 

@@ -73,6 +73,7 @@ vi.mock('./lib/api', async (importOriginal) => {
         slice_tracks: [{ id: 'TRK-1', track_id: '7', mission_id: 'MSN-1', pipeline_id: 'PIPE-1', source_profile_id: 'SRC-1', movement_key: 'entry:1|exit:2', movement_label: '东进口 → 西出口', trajectory_enu_m: [[0, 0], [1, 1]], trajectory_gcj02: [[117, 36.7], [117.0001, 36.7001]], anchor_gcj02: [117, 36.7], vehicle_class: 'motor', yolo_class_id: 3, yolo_class_name: 'car', yolo_model_id: 'yolo11s.pt@abc123', class_mapping_version: 'visdrone-business/v1', quality_status: 'verified', avg_speed_kmh: 31.5, max_speed_kmh: 42, started_at: '2026-07-21T08:00:00Z', ended_at: '2026-07-21T08:00:20Z' }],
         conflicts: [{ id: 'C-1', occurred_at: '2026-07-21T08:00:15Z', severity: 'warning', ttc_sec: 1.2, attributed_movements: ['entry:1|exit:2'] }],
       }),
+      exportTrajectoryGeoJSON: vi.fn().mockResolvedValue(new Blob(['{}'], { type: 'application/geo+json' })),
       replayMissions: vi.fn().mockResolvedValue({ schema_version: 'uav.replay-missions/v1', items: [
         { mission_id: 'MSN-1', source_profile_id: 'SRC-1', status: 'sealed', duration_ms: 20000, coordinate_coverage_ratio: 1, journey_count: 1, behavior_count: 1, algorithm_versions: { sampling: 'event-faithful/v1' }, accuracy: { idf1: 'not_evaluated', hota: 'not_evaluated', id_switch: 'not_evaluated', position_rmse: 'not_evaluated', speed_mae: 'not_evaluated', reid_accuracy: 'not_evaluated' } },
       ] }),
@@ -142,6 +143,7 @@ vi.mock('./lib/api', async (importOriginal) => {
       updateDrone: vi.fn(),
       createDrone: vi.fn(),
       createSource: vi.fn(),
+      scanSources: vi.fn(),
       createFlightPlan: vi.fn(),
       createMission: vi.fn(),
       enforcementZones: vi.fn().mockResolvedValue([
@@ -188,6 +190,18 @@ function open(path) {
 }
 
 describe('Console2 full prototype', () => {
+  it('downloads committed mission GeoJSON and disables cross-mission export', async () => {
+    const click = vi.spyOn(HTMLAnchorElement.prototype, 'click').mockImplementation(() => {})
+    open('/gis?intersection_id=INT-I5&mission_id=MSN-1')
+    await waitFor(() => expect(screen.getByLabelText('轨迹任务')).toHaveValue('MSN-1'))
+    fireEvent.click(screen.getByRole('button', { name: '导出任务轨迹 GeoJSON' }))
+    await waitFor(() => expect(platformApi.exportTrajectoryGeoJSON).toHaveBeenCalledWith('INT-I5', 'MSN-1'))
+    await waitFor(() => expect(click).toHaveBeenCalled())
+    fireEvent.change(screen.getByLabelText('轨迹任务'), { target: { value: 'all' } })
+    expect(screen.getByRole('button', { name: '导出任务轨迹 GeoJSON' })).toBeDisabled()
+    click.mockRestore()
+  })
+
   beforeEach(() => {
     delete window.__RUNTIME_CONFIG__
     window.localStorage.clear()
@@ -542,6 +556,48 @@ describe('Console2 full prototype', () => {
     platformApi.trajectoryReplay.mockResolvedValue(baseReplay)
   })
 
+  it('advances only playback end while preserving the selected start', async () => {
+    open('/gis?intersection_id=INT-I5&mission_id=MSN-1&cursor_ms=4000&window_start_ms=2000&playback_speed=2')
+    await waitFor(() => expect(screen.getByLabelText('任务回放时间')).toHaveValue('4000'))
+    expect(await screen.findByText('1 条轨迹 · 1 个行为')).toBeInTheDocument()
+    fireEvent.click(screen.getByRole('button', { name: '播放历史回放' }))
+    await waitFor(() => expect(platformApi.trajectoryReplay).toHaveBeenLastCalledWith(
+      'INT-I5', expect.objectContaining({ cursor_sec: 6, window_sec: 4 }),
+    ), { timeout: 2500 })
+    expect(screen.getByLabelText('回放窗口开始时间')).toHaveValue('2000')
+    await waitFor(() => expect(platformApi.trajectoryReplay).toHaveBeenLastCalledWith(
+      'INT-I5', expect.objectContaining({ cursor_sec: 8, window_sec: 6 }),
+    ), { timeout: 2500 })
+    expect(screen.getByLabelText('回放窗口开始时间')).toHaveValue('2000')
+    expect(new URLSearchParams(window.location.search).get('window_start_ms')).toBe('2000')
+    fireEvent.click(screen.getByRole('button', { name: '暂停历史回放' }))
+  })
+
+  it('keeps a fixed start for windows longer than five minutes', async () => {
+    platformApi.replayMissions.mockResolvedValueOnce({ items: [
+      { mission_id: 'MSN-1', source_profile_id: 'SRC-1', status: 'sealed', duration_ms: 720000, journey_count: 1 },
+    ] })
+    open('/gis?intersection_id=INT-I5&mission_id=MSN-1&cursor_ms=305000&window_start_ms=1000')
+    await waitFor(() => expect(platformApi.trajectoryReplay).toHaveBeenLastCalledWith(
+      'INT-I5', expect.objectContaining({ cursor_sec: 305, window_sec: 300, window_start_sec: 1 }),
+    ))
+    await waitFor(() => expect(screen.getByLabelText('任务回放时间')).toHaveAttribute('max', '720000'))
+    fireEvent.change(screen.getByLabelText('任务回放时间'), { target: { value: '360000' } })
+    await waitFor(() => expect(platformApi.trajectoryReplay).toHaveBeenLastCalledWith(
+      'INT-I5', expect.objectContaining({ cursor_sec: 360, window_sec: 300, window_start_sec: 1 }),
+    ))
+    expect(screen.getByLabelText('回放窗口开始时间')).toHaveValue('1000')
+  })
+
+  it('restarts completed playback from the selected start without resetting it', async () => {
+    open('/gis?intersection_id=INT-I5&mission_id=MSN-1&cursor_ms=20000&window_start_ms=5000')
+    expect(await screen.findByText('1 条轨迹 · 1 个行为')).toBeInTheDocument()
+    fireEvent.click(screen.getByRole('button', { name: '播放历史回放' }))
+    await waitFor(() => expect(screen.getByLabelText('任务回放时间')).toHaveValue('5100'))
+    expect(screen.getByLabelText('回放窗口开始时间')).toHaveValue('5000')
+    fireEvent.click(screen.getByRole('button', { name: '暂停历史回放' }))
+  })
+
   it('does not overlap replay requests while continuous playback advances', async () => {
     const baseReplay = await platformApi.trajectoryReplay('INT-I5', {})
     let releaseReplay
@@ -610,6 +666,27 @@ describe('Console2 full prototype', () => {
     ))
   })
 
+  it('filters lane changes from the direction menu using behavior facts', async () => {
+    open('/gis?intersection_id=INT-I5&mission_id=MSN-1&cursor_ms=15000&window_start_ms=0&track_id=RT-1&movement_key=N-S')
+    fireEvent.change(await screen.findByLabelText('转向类型'), { target: { value: 'lane_change' } })
+    await waitFor(() => expect(platformApi.trajectoryReplay).toHaveBeenLastCalledWith(
+      'INT-I5', expect.objectContaining({ mission_id: 'MSN-1', behavior: 'lane_change' }),
+    ))
+    let params = platformApi.trajectoryReplay.mock.calls.at(-1)[1]
+    expect(params).not.toHaveProperty('turn_behavior')
+    expect(params).not.toHaveProperty('track_id')
+    expect(params).not.toHaveProperty('movement_key')
+    expect(screen.getByLabelText('转向类型')).toHaveValue('lane_change')
+    expect(screen.getByLabelText('轨迹行为')).toHaveValue('lane_change')
+    fireEvent.change(screen.getByLabelText('转向类型'), { target: { value: 'left_turn' } })
+    await waitFor(() => expect(platformApi.trajectoryReplay).toHaveBeenLastCalledWith(
+      'INT-I5', expect.objectContaining({ turn_behavior: 'left_turn' }),
+    ))
+    params = platformApi.trajectoryReplay.mock.calls.at(-1)[1]
+    expect(params).not.toHaveProperty('behavior')
+    expect(screen.getByLabelText('轨迹行为')).toHaveValue('all')
+  })
+
   it('never requests sealed Mission replay from realtime monitoring', async () => {
     platformApi.replayMissions.mockClear()
     platformApi.trajectoryReplay.mockClear()
@@ -644,7 +721,7 @@ describe('Console2 full prototype', () => {
   it('sorts flow ranking accessibly and preserves the analysis state in the URL', async () => {
     const baseReplay = await platformApi.trajectoryReplay('INT-I5', {})
     platformApi.trajectoryReplay.mockClear()
-    platformApi.trajectoryReplay.mockResolvedValueOnce({
+    platformApi.trajectoryReplay.mockResolvedValue({
       ...baseReplay,
       analysis: { ...baseReplay.analysis, movement_ranking: [
         { movement_key: 'entry:1|exit:2', movement_label: '东进口 → 西出口', movement_source: 'road_context', vehicle_count: 2, share: 0.25, avg_speed_kmh: 31.5, p85_speed_kmh: 38, conflict_count: 1 },
@@ -666,10 +743,45 @@ describe('Console2 full prototype', () => {
     fireEvent.click(screen.getByRole('button', { name: '东进口 → 西出口 2 辆' }))
     await waitFor(() => expect(new URLSearchParams(window.location.search).get('movement_key')).toBe('entry:1|exit:2'))
 
-    await waitFor(() => expect(platformApi.trajectoryReplay).toHaveBeenLastCalledWith('INT-I5', expect.objectContaining({
-      movement_key: 'entry:1|exit:2',
-    })))
+    expect(platformApi.trajectoryReplay.mock.calls.at(-1)[1]).not.toHaveProperty('movement_key')
+    expect(screen.getByRole('button', { name: '北进口 → 南出口 6 辆' })).toBeInTheDocument()
     expect(screen.getByRole('tab', { name: '流向排名' })).toHaveAttribute('aria-selected', 'true')
+    platformApi.trajectoryReplay.mockResolvedValue(baseReplay)
+  })
+
+  it('keeps all sidebar choices when focusing movements, classes and tracks', async () => {
+    const replay = await platformApi.trajectoryReplay('INT-I5', {})
+    const secondTrack = { ...replay.tracks[0], track_id: '8', yolo_class_id: 4, yolo_class_name: 'truck', movement_key: 'turn:unknown', movement_label: '未知方向（进口未知）' }
+    platformApi.trajectoryReplay.mockResolvedValue({
+      ...replay, tracks: [...replay.tracks, secondTrack],
+      analysis: {
+        ...replay.analysis,
+        movement_ranking: [...replay.analysis.movement_ranking, { movement_key: 'turn:unknown', movement_label: '未知方向（进口未知）', vehicle_count: 1 }],
+        class_summary: { ...replay.analysis.class_summary, yolo: [...replay.analysis.class_summary.yolo, { class_id: 4, class_name: 'truck', count: 1 }] },
+      },
+    })
+    open('/gis?intersection_id=INT-I5&mission_id=MSN-1&cursor_ms=10000')
+    const movement = await screen.findByRole('button', { name: '东进口 → 西出口 2 辆' })
+    const calls = platformApi.trajectoryReplay.mock.calls.length
+    fireEvent.click(movement)
+    await waitFor(() => expect(movement).toHaveAttribute('aria-pressed', 'true'))
+    expect(screen.getByRole('button', { name: '未知方向（进口未知） 1 辆' })).toBeInTheDocument()
+    fireEvent.click(screen.getByRole('tab', { name: '原始分类' }))
+    const car = screen.getByRole('button', { name: /YOLO car/ })
+    fireEvent.click(car)
+    expect(car).toHaveAttribute('aria-pressed', 'true')
+    expect(screen.getByRole('button', { name: /YOLO truck/ })).toBeInTheDocument()
+    expect(screen.getByLabelText('原始 YOLO 分类')).toHaveValue('all')
+    fireEvent.click(screen.getByRole('tab', { name: '代表轨迹' }))
+    fireEvent.click(screen.getByRole('button', { name: /Track #8/ }))
+    expect(screen.getByRole('button', { name: /Track #7/ })).toBeInTheDocument()
+    expect(screen.getByRole('button', { name: /Track #8/ })).toHaveAttribute('aria-pressed', 'true')
+    expect(screen.getByText('Track #8 识别与运行证据')).toBeInTheDocument()
+    expect(platformApi.trajectoryReplay).toHaveBeenCalledTimes(calls)
+    fireEvent.click(screen.getByRole('tab', { name: '流向排名' }))
+    expect(screen.getByRole('button', { name: '东进口 → 西出口 2 辆' })).toBeInTheDocument()
+    expect(screen.getByRole('button', { name: '未知方向（进口未知） 1 辆' })).toBeInTheDocument()
+    platformApi.trajectoryReplay.mockResolvedValue(replay)
   })
 
   it('does not present pending road9 trajectory queries as zero data', async () => {
@@ -1025,6 +1137,35 @@ describe('Console2 full prototype', () => {
     expect(screen.queryByText('1 项量算 · vv7')).not.toBeInTheDocument()
   })
 
+  it('scans sources directly from the fleet action and reports pending videos', async () => {
+    platformApi.createMission.mockClear()
+    platformApi.stopMission.mockClear()
+    platformApi.retryMission.mockClear()
+    platformApi.scanSources.mockResolvedValueOnce({
+      scanned: 3, registered: 2, updated: 0, unchanged: 1, pending: 1,
+      items: [
+        { file_name: '新路口.mp4', profile_id: 'SRC-NEW', intersection_name: '崇华路 × 新泺大街', action: 'registered' },
+        { file_name: '待处理.mp4', profile_id: 'SRC-PENDING', reason_code: 'scan_telemetry_missing', action: 'registered' },
+      ],
+    })
+    open('/drones?tab=fleet')
+
+    fireEvent.click(await screen.findByRole('button', { name: '识别数据源' }))
+    expect(await screen.findByText('视频目录扫描完成')).toBeInTheDocument()
+    expect(screen.getByText(/扫描 3 个视频 · 新增 2 · 更新 0 · 待处理 1/)).toBeInTheDocument()
+    expect(platformApi.scanSources).toHaveBeenCalledTimes(1)
+    expect(platformApi.createMission).not.toHaveBeenCalled()
+    expect(platformApi.stopMission).not.toHaveBeenCalled()
+    expect(platformApi.retryMission).not.toHaveBeenCalled()
+    expect(platformApi.createDrone).not.toHaveBeenCalled()
+    expect(platformApi.createSource).not.toHaveBeenCalled()
+
+    fireEvent.click(screen.getByRole('button', { name: '查看扫描结果' }))
+    const result = screen.getByRole('dialog', { name: '数据源识别结果' })
+    expect(result).toHaveTextContent('新路口.mp4崇华路 × 新泺大街已登记')
+    expect(result).toHaveTextContent('待处理.mp4待确认待配对遥测')
+  })
+
   it('surfaces the backend overlap decision and keeps the plan as a draft', async () => {
     open('/drones?tab=plans')
     fireEvent.click(await screen.findByText('夜间货车限行验证'))
@@ -1185,11 +1326,63 @@ describe('Console2 full prototype', () => {
     await waitFor(() => expect(platformApi.surveyEvidence).toHaveBeenCalledTimes(evidenceReadsBeforeRetry + 1))
   })
 
+  it('shows enforcement outputs in the list and point coordinates and linkage in the selected clue', async () => {
+    const clue = {
+      id: 'CLUE-OUTPUT', clue_type: 'truck_restriction', delivery_status: 'not_queued',
+      position: { location_name: '小清河北路', coordinate_system: 'ENU', coordinates: [0, 3] },
+      trajectory: {
+        coordinate_system: 'ENU', truncated: true, points: [
+          { coordinates: [0, 3], source_timestamp_sec: 0 },
+          { coordinates: null, source_timestamp_sec: 1 },
+          { coordinates: [2, 4], source_timestamp_sec: 2 },
+        ],
+      },
+      alert_level: 'critical',
+      platform_linkage: { status: 'blocked', reason: '平台对接及审批尚未配置' },
+    }
+    platformApi.enforcementClues.mockResolvedValueOnce([
+      clue, { id: 'CLUE-LEGACY', clue_type: 'dwell', delivery_status: 'not_queued' },
+    ])
+    platformApi.enforcementClue.mockResolvedValueOnce(clue)
+
+    open('/enforcement')
+
+    const row = await screen.findByRole('row', { name: /CLUE-OUTPUT/ })
+    for (const value of ['小清河北路', 'ENU · 3 点', '严重', '待提交']) {
+      expect(within(row).getByRole('cell', { name: value })).toBeInTheDocument()
+    }
+    const legacyRow = screen.getByRole('row', { name: /CLUE-LEGACY/ })
+    for (const value of ['无有效坐标', '暂无轨迹', '未分级', '尚未联动']) {
+      expect(within(legacyRow).getByRole('cell', { name: value })).toBeInTheDocument()
+    }
+    fireEvent.click(row)
+
+    const drawer = within(await screen.findByRole('dialog', { name: '货车限行候选' }))
+    expect(drawer.getByText('ENU · 0.000000, 3.000000')).toBeInTheDocument()
+    expect(drawer.getByText('平台对接及审批尚未配置')).toBeInTheDocument()
+    expect(drawer.getByText('暂无回执')).toBeInTheDocument()
+    expect(drawer.getByText('待提交')).toBeInTheDocument()
+    fireEvent.click(drawer.getByRole('button', { name: '提交联动平台' }))
+    expect(drawer.getByRole('status')).toHaveTextContent('平台对接及审批尚未配置')
+    fireEvent.click(drawer.getByText('查看逐点坐标 · ENU · 3 点 · 快照已截断'))
+    expect(drawer.getByRole('row', { name: '1 0 0.000000, 3.000000' })).toBeVisible()
+    expect(drawer.getByRole('row', { name: '2 1 缺失' })).toBeVisible()
+  })
+
   it('persists enforcement clue technical confirmation through the I4 API', async () => {
     open('/enforcement?event_id=CLUE-I4-01')
-    fireEvent.click(await screen.findByRole('button', { name: '确认 AI 线索' }))
+    expect(await screen.findByRole('button', { name: '确认 AI 线索' })).toBeDisabled()
+    fireEvent.change(screen.getByLabelText('复核原因'), { target: { value: '轨迹与画面核对一致' } })
+    fireEvent.click(screen.getByRole('button', { name: '确认 AI 线索' }))
     await waitFor(() => expect(platformApi.reviewEnforcementClue).toHaveBeenCalledWith('CLUE-I4-01', expect.objectContaining({ review_status: 'reviewed_confirmed', expected_revision: 1 })))
     expect(screen.queryByText('工程契约样本')).not.toBeInTheDocument()
+  })
+
+  it('reads enforcement evidence through the authenticated client', async () => {
+    open('/enforcement?event_id=CLUE-I4-01')
+    fireEvent.click(await screen.findByRole('button', { name: '打开证据', exact: true }))
+    await waitFor(() => expect(platformApi.surveyEvidence).toHaveBeenCalledWith('EVI-I4-01'))
+    expect(await screen.findByRole('link', { name: '查看原始材料' })).toHaveAttribute('href', expect.stringContaining('blob:'))
   })
 
   it('saves a zone candidate with PostgreSQL revision state', async () => {

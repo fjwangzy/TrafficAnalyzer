@@ -1,0 +1,41 @@
+#!/bin/sh
+set -eu
+root=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)
+case "${1:-}" in
+    -h|--help|'')
+        echo 'traffic-db hg-check --highgo-env /private/.env.hg [--ssl-root-cert /path/ca.pem]'
+        echo 'traffic-db {inspect|prepare|migrate|verify|switch|accept|restore-source} --workspace /private/cutover [options]'
+        exit 0 ;;
+    hg-check)
+        shift
+        config= ca=
+        while [ "$#" -gt 0 ]; do
+            case "$1" in
+                --highgo-env|--ssl-root-cert)
+                    if [ "$#" -lt 2 ]; then echo 'HG_CONFIG missing argument value' >&2; exit 2; fi
+                    if [ "$1" = --highgo-env ]; then config="$2"; else ca="$2"; fi
+                    shift 2 ;;
+                *) echo "HG_CONFIG unknown argument" >&2; exit 2 ;;
+            esac
+        done
+        case "$config" in /*) ;; *) echo 'HG_CONFIG --highgo-env requires an absolute path' >&2; exit 2 ;; esac
+        if [ ! -f "$config" ] || [ -L "$config" ] || [ "$(stat -c '%a' "$config")" != 600 ]; then
+            echo 'HG_CONFIG connection file must be a regular mode-600 file' >&2
+            exit 2
+        fi
+        image=$(cat "$root/IMAGE_ID")
+        case "$image" in sha256:*) ;; *) echo 'HG_CONFIG invalid bundled image reference' >&2; exit 2 ;; esac
+        if ! docker image inspect "$image" >/dev/null 2>&1; then
+            (cd "$root" && sha256sum -c IMAGE_SHA256) >&2
+            docker load -i "$root/hg-probe-image.tar" >&2
+        fi
+        set -- --mount "type=bind,src=$config,dst=/config/highgo.env,readonly"
+        if [ -n "$ca" ]; then
+            case "$ca" in /*) ;; *) echo 'HG_CONFIG --ssl-root-cert requires an absolute path' >&2; exit 2 ;; esac
+            set -- "$@" --mount "type=bind,src=$ca,dst=/config/ca.pem,readonly" -e PGSSLROOTCERT=/config/ca.pem
+        fi
+        exec docker run --rm --pull never --read-only --network host --cap-drop ALL \
+             --security-opt no-new-privileges "$@" "$image" ;;
+    *)
+        exec "$root/runtime-python" "$root/cutover.py" "$@" ;;
+esac

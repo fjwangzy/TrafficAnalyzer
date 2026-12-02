@@ -494,6 +494,8 @@ class MissionRecord(Base):
     reason_code: Mapped[str | None] = mapped_column(String(80), nullable=True)
     error_message: Mapped[str | None] = mapped_column(Text, nullable=True)
     pipeline_id: Mapped[str | None] = mapped_column(String(40), nullable=True, index=True)
+    recording_sha256: Mapped[str | None] = mapped_column(String(64), nullable=True)
+    superseded_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
     context_snapshot: Mapped[dict] = mapped_column(JSON, nullable=False, default=dict)
     created_by: Mapped[int | None] = mapped_column(ForeignKey("uav_users.id"), nullable=True)
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now(), nullable=False)

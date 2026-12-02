@@ -98,7 +98,7 @@ def test_cached_tail_matches_plain_contract(tmp_path):
         store.disk.close()
 
 
-def test_batch_validation_and_full_archive_equivalence(tmp_path):
+def test_batch_validation_and_full_archive_equivalence(tmp_path, monkeypatch):
     store = DeltaTracks(tmp_path)
     try:
         store.append_batch([point_row("a", 0, 80), point_row("b", 0, 80)])
@@ -110,7 +110,16 @@ def test_batch_validation_and_full_archive_equivalence(tmp_path):
             store.append_batch([point_row("a", 200), invalid, point_row("a", 201)])
         assert len(store.rows["a"]["trajectory_px"]) == 200
         assert list(store.rows["a"]["trajectory_frame_nums"]) == list(range(200))
+        reads = []
+        records = store.blocks.records
+
+        def counted_records(key):
+            reads.append(key)
+            yield from records(key)
+
+        monkeypatch.setattr(store.blocks, "records", counted_records)
         store.finish({"track_id": "a", "point_count": 200, "metadata": {"track_id": "a"}})
+        assert reads == ["a"]
         assert all(store.closed["a"][field] == expected[field] for field in POINT_FIELDS)
         with pytest.raises(ValueError, match="closed"):
             store.append_batch([point_row("a", 200)])
@@ -118,14 +127,23 @@ def test_batch_validation_and_full_archive_equivalence(tmp_path):
         store.disk.close()
 
 
-def test_failed_sql_batch_leaves_disk_counts_and_cache_unchanged(tmp_path):
+def test_failed_block_batch_leaves_counts_cache_and_file_unchanged(tmp_path, monkeypatch):
     store = DeltaTracks(tmp_path)
     try:
         store.append(point_row("a", 0))
-        store.disk.execute("CREATE TRIGGER reject_b BEFORE INSERT ON arrays WHEN NEW.track='b' BEGIN SELECT RAISE(ABORT, 'fixture rejection'); END")
-        import sqlite3
-        with pytest.raises(sqlite3.IntegrityError, match="fixture rejection"):
+        boundary = store.blocks.path.stat().st_size
+        original = store.blocks.stream
+        class FailingStream:
+            def __getattr__(self, name):
+                return getattr(original, name)
+            def write(self, data):
+                original.write(data[:2])
+                raise OSError("disk write failed")
+        monkeypatch.setattr(store.blocks, 'stream', FailingStream())
+        with pytest.raises(OSError, match="disk write failed"):
             store.append_batch([point_row("a", 1), point_row("b", 0)])
+        original.flush()
+        assert store.blocks.path.stat().st_size == boundary
         assert set(store.rows) == {"a"}
         assert len(store.rows["a"]["trajectory_px"]) == 1
         assert list(store.rows["a"]["trajectory_frame_nums"]) == [0]

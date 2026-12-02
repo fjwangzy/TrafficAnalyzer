@@ -17,7 +17,7 @@ import uuid
 from urllib.parse import urlencode
 
 from kafka import KafkaConsumer, TopicPartition
-from kafka.admin import ConfigResource, ConfigResourceType, KafkaAdminClient, NewTopic
+from kafka.admin import KafkaAdminClient, NewTopic
 from kafka.errors import TopicAlreadyExistsError
 
 
@@ -116,16 +116,6 @@ def ensure_topics(bootstrap: str, topic_names: list[str]) -> list[str]:
                 )
             except TopicAlreadyExistsError:
                 pass
-        admin.alter_configs(
-            [
-                ConfigResource(
-                    ConfigResourceType.TOPIC,
-                    name,
-                    configs=local_retention,
-                )
-                for name in topic_names
-            ]
-        )
         return missing
     finally:
         admin.close()

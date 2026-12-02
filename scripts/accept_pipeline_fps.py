@@ -57,7 +57,10 @@ def inspect_diagnosis(path, minimum_fps=3., duration=300., capacity=32):
     known_depths = [row[2] for row in samples if row[2] >= 0]
     fraction_full = sum(depth >= capacity for depth in known_depths)/len(known_depths) if known_depths else None
     passed = rate >= minimum_fps and late >= minimum_fps and late >= .9*early and fraction_full is not None and fraction_full < .1
-    return {"file": str(path), "pipeline": name, "status": "passed" if passed else "failed", "duration_sec": elapsed, "completed_fps": rate, "watermark_basis": "egress local business submission; not database receipt", "arrival_fps": {role: (samples[-1][4][role]-samples[0][4][role])/elapsed for role in ("tracker", "show")}, "early_half_fps": early, "late_half_fps": late, "full_queue_sample_fraction": fraction_full}
+    result = {"file": str(path), "pipeline": name, "status": "passed" if passed else "failed", "duration_sec": elapsed, "completed_fps": rate, "watermark_basis": "egress local business submission; not database receipt", "arrival_fps": {role: (samples[-1][4][role]-samples[0][4][role])/elapsed for role in ("tracker", "show")}, "early_half_fps": early, "late_half_fps": late, "full_queue_sample_fraction": fraction_full}
+    if len(known_depths) != len(samples):
+        result.update(status="not_evaluated", reason="queue depth unavailable for one or more samples; cannot assess full-queue fraction")
+    return result
 
 
 def main():

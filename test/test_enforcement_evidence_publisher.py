@@ -30,7 +30,7 @@ def test_publishes_only_after_managed_source_and_detector_frames_exist():
         node.process(frame)
 
     topic, envelope, durable = publisher.published[0]
-    assert topic == "uav_enforcement_clues_1"
+    assert topic == "uav_enforcement_clues"
     assert durable is True
     assert envelope["data"]["evidence_status"] == "complete"
     assert [item["kind"] for item in envelope["data"]["evidence_files"]] == [

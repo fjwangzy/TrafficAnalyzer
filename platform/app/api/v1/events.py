@@ -6,6 +6,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.core.database import get_db
 from app.services.survey_service import SurveyService
+from app.services.event_keyframe_archive import RustFSUnavailable
 
 router = APIRouter(prefix="/events", tags=["events"])
 
@@ -82,6 +83,8 @@ async def create_event_survey(
         raise HTTPException(status_code=404, detail=str(exc))
     except PermissionError as exc:
         raise HTTPException(status_code=403, detail=str(exc))
+    except RustFSUnavailable as exc:
+        raise HTTPException(status_code=503, detail=str(exc))
     except RuntimeError as exc:
         raise HTTPException(status_code=409, detail=str(exc))
     except ValueError as exc:

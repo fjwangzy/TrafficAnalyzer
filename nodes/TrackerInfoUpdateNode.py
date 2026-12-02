@@ -3,6 +3,7 @@ import copy
 import logging
 import os
 from collections import Counter
+from utils_local.analytics_schedule import AnalyticsScheduler, analysis_due
 
 import cv2
 import numpy as np
@@ -75,6 +76,9 @@ class TrackerInfoUpdateNode:
     """活动跟踪更新模块"""
 
     def __init__(self, config: dict) -> None:
+        self._scheduler = AnalyticsScheduler(config)
+        self._derive_state = True
+        self._state_timestamp = None
         self.buffer_tracks = {}  # 生命周期尚未结束的活动轨迹
         self.legacy_max_lost_sec = float(
             config.get("tracking_node", {}).get("max_lost_sec", 2.0)
@@ -105,6 +109,7 @@ class TrackerInfoUpdateNode:
         class_id: int,
         class_name: str | None,
         yolo_model_id: str | None,
+        force: bool = False,
     ) -> None:
         """以最近若干帧的业务类别投票更新活动轨迹，保留同帧原始类别血缘。"""
         current_class = classify_vehicle(
@@ -121,17 +126,22 @@ class TrackerInfoUpdateNode:
             del track.class_name_history[:trim]
             del track.vehicle_class_history[:trim]
 
-        voted_class, voted_count = Counter(track.vehicle_class_history).most_common(1)[
-            0
-        ]
-        raw_pairs = Counter(zip(track.class_id_history, track.class_name_history))
-        voted_id, voted_name = raw_pairs.most_common(1)[0][0]
         track.current_vehicle_class = current_class
+        track.yolo_model_id = yolo_model_id
+        if not self._derive_state and not force and getattr(track, "state_computed_at", None) is not None:
+            return
+        self._materialize_vehicle_class(track)
+
+    def _materialize_vehicle_class(self, track):
+        if not track.vehicle_class_history:
+            return
+        track.state_computed_at = self._state_timestamp
+        voted_class, voted_count = Counter(track.vehicle_class_history).most_common(1)[0]
+        voted_id, voted_name = Counter(zip(track.class_id_history, track.class_name_history)).most_common(1)[0][0]
         track.vehicle_class = voted_class
         track.vehicle_class_confidence = voted_count / len(track.vehicle_class_history)
         track.yolo_class_id = voted_id
         track.yolo_class_name = voted_name
-        track.yolo_model_id = yolo_model_id
         track.class_mapping_version = self.class_mapping_version
 
     def flush(
@@ -177,6 +187,10 @@ class TrackerInfoUpdateNode:
         assert isinstance(frame_element, FrameElement), (
             f"TrackerInfoUpdateNode | 输入元素格式错误 {type(frame_element)}"
         )
+
+        self._scheduler.apply(frame_element)
+        self._derive_state = analysis_due(frame_element, "state")
+        self._state_timestamp = float(frame_element.timestamp)
 
         quality_is_explicit = (
             getattr(frame_element, "geo_reference_quality", None) is not None
@@ -262,6 +276,7 @@ class TrackerInfoUpdateNode:
                     tracked_cls_ids[i],
                     class_name,
                     getattr(frame_element, "yolo_model_id", None),
+                    force=association_id in frame_element.analytics_schedule["refresh_ids"],
                 )
             track.tracking_method = tracking_diagnostics.get(
                 "tracking_method", track.tracking_method
@@ -548,6 +563,7 @@ class TrackerInfoUpdateNode:
         completed_tracks = []
         for key in keys_to_remove:
             track = self.buffer_tracks[key]
+            self._materialize_vehicle_class(track)
             duration = track.timestamp_last - track.timestamp_first
             if (
                 duration >= self.min_track_duration

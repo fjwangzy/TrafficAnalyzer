@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from datetime import datetime
 
+from fastapi.encoders import jsonable_encoder
 from fastapi import APIRouter, Depends, HTTPException, Query, Request, status
 from sqlalchemy import func, select
 from sqlalchemy.ext.asyncio import AsyncSession
@@ -20,6 +21,7 @@ from app.models.drone_store import (
 )
 from app.models.metrics import ConflictEvent, TrackEvent, TrafficMetric
 from app.models.mission import (
+    DroneRecord,
     FlightSegmentRecord,
     LaneAnnotationTaskRecord,
     MissionRecord,
@@ -75,7 +77,7 @@ async def _call(awaitable):
     except MissionError as exc:
         raise HTTPException(
             status_code=exc.status_code,
-            detail={"code": exc.code, "message": exc.detail},
+            detail=jsonable_encoder({"code": exc.code, "message": exc.detail, **exc.context}),
         ) from exc
 
 
@@ -126,6 +128,12 @@ async def list_sources(request: Request):
     return await _call(_orchestrator(request).list_sources())
 
 
+@router.post("/sources/scan")
+async def scan_sources(request: Request):
+    _admin(request)
+    return await _call(_orchestrator(request).scan_sources())
+
+
 @router.get("/sources/{profile_id}/results")
 async def get_source_results(profile_id: str, request: Request, db: AsyncSession = Depends(get_db)):
     """Return persisted Mission, situation, insight, survey and annotation entrypoints for one source."""
@@ -156,17 +164,19 @@ async def get_source_results(profile_id: str, request: Request, db: AsyncSession
     frame_count = int(await db.scalar(select(func.count()).select_from(SurveyFrame).where(SurveyFrame.task_id.in_(task_ids)))) if task_ids else 0
     annotation_count = int(await db.scalar(select(func.count()).select_from(SceneAnnotation).where(SceneAnnotation.task_id.in_(task_ids)))) if task_ids else 0
     report_count = int(await db.scalar(select(func.count()).select_from(SurveyReport).where(SurveyReport.task_id.in_(task_ids)))) if task_ids else 0
-    inter_id = missions[0].inter_id if missions else (batches[0][1].inter_id if batches else None)
-    metric_count = int(await db.scalar(select(func.count()).select_from(TrafficMetric).where(TrafficMetric.inter_id == inter_id))) if inter_id else 0
-    track_count = int(await db.scalar(select(func.count()).select_from(TrackEvent).where(TrackEvent.inter_id == inter_id))) if inter_id else 0
-    conflict_count = int(await db.scalar(select(func.count()).select_from(ConflictEvent).where(ConflictEvent.inter_id == inter_id))) if inter_id else 0
+    result_inter_id = missions[0].inter_id if missions else (batches[0][1].inter_id if batches else None)
+    drone = await db.get(DroneRecord, video.drone_id)
+    inter_id = result_inter_id or (drone.default_inter_id if drone else None)
+    metric_count = int(await db.scalar(select(func.count()).select_from(TrafficMetric).where(TrafficMetric.inter_id == result_inter_id))) if result_inter_id else 0
+    track_count = int(await db.scalar(select(func.count()).select_from(TrackEvent).where(TrackEvent.inter_id == result_inter_id))) if result_inter_id else 0
+    conflict_count = int(await db.scalar(select(func.count()).select_from(ConflictEvent).where(ConflictEvent.inter_id == result_inter_id))) if result_inter_id else 0
     lane_tasks = (
         await db.execute(
             select(LaneAnnotationTaskRecord)
-            .where(LaneAnnotationTaskRecord.inter_id == inter_id)
+            .where(LaneAnnotationTaskRecord.inter_id == result_inter_id)
             .order_by(LaneAnnotationTaskRecord.created_at.desc())
         )
-    ).scalars().all() if inter_id else []
+    ).scalars().all() if result_inter_id else []
     flight_segments = (
         await db.execute(
             select(FlightSegmentRecord)
@@ -338,7 +348,7 @@ async def stop_mission(mission_id: str, body: MissionAction, request: Request):
 @router.post("/missions/{mission_id}/retry", status_code=status.HTTP_201_CREATED)
 async def retry_mission(mission_id: str, body: MissionAction, request: Request):
     actor_id = _admin(request)
-    return await _call(_orchestrator(request).retry_mission(mission_id, body.reason, actor_id))
+    return await _call(_orchestrator(request).retry_mission(mission_id, body.reason, actor_id, body.confirmation_token))
 
 
 @router.get("/drones/{drone_id}/trajectory")

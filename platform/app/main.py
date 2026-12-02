@@ -38,6 +38,7 @@ from app.services.dashboard_read_model import DashboardReadModel
 from app.services.dashboard_situation import DashboardSituationReadModel
 from app.services.enforcement_service import EnforcementService
 from app.services.event_center import EventCenter
+from app.services.event_keyframe_archive import EventKeyframeArchiveWorker
 from app.services.lane_annotation_store import LaneAnnotationStore
 from app.services.metric_store import PostgresMetricStoreAdapter
 from app.services.mission_orchestrator import MissionOrchestrator, PipelineManagerAdapter
@@ -181,9 +182,13 @@ async def lifespan(app: FastAPI):
             poll_sec=settings.mission_scheduler_poll_sec,
         )
     survey_worker = SurveyWorker()
+    keyframe_archive = None
     if db_available:
         await survey_worker.start()
         await mission_orchestrator.start()
+        if settings.rustfs_enabled:
+            keyframe_archive = EventKeyframeArchiveWorker(async_session_maker)
+            keyframe_archive.start()
 
     # Store on app state
     app.state.ws_manager = ws_manager
@@ -191,6 +196,8 @@ async def lifespan(app: FastAPI):
     app.state.lane_annotation_store = lane_annotation_store
     app.state.metric_store = metric_store
     app.state.replay_repository = replay_repository
+    from app.services.trajectory_geojson import PostgresTrajectoryGeoJSON
+    app.state.trajectory_geojson = PostgresTrajectoryGeoJSON(async_session_maker) if db_available else None
     app.state.audit_service = audit_service
     app.state.enforcement_service = enforcement_service
     app.state.dashboard_read_model = dashboard_read_model
@@ -217,6 +224,8 @@ async def lifespan(app: FastAPI):
     await pipeline_manager.stop_all()
     if survey_worker:
         await survey_worker.stop()
+    if keyframe_archive:
+        await keyframe_archive.stop()
     if incremental_jobs:
         await incremental_jobs.stop()
     if recovery_service:
@@ -243,6 +252,10 @@ app.add_middleware(
     allow_credentials=True,
     allow_methods=["*"],
     allow_headers=["*"],
+    expose_headers=[
+        "ETag", "X-Content-SHA256", "X-Storage-Backend",
+        "X-Evidence-Archive-Status", "X-Evidence-Integrity-Status",
+    ],
 )
 
 # Add authentication middleware

@@ -10,6 +10,7 @@ from shapely.geometry import Point, shape
 
 from elements.FrameElement import FrameElement
 from elements.VideoEndBreakElement import VideoEndBreakElement
+from utils_local.model_outputs import enforcement_spatial_output
 from utils_local.track_lifecycle import mature_tracks_of
 from utils_local.utils import profile_time
 
@@ -25,6 +26,12 @@ class EnforcementDetectionNode:
             cfg["zones"] = snapshot.get("zones", [])
             cfg["rules"] = snapshot.get("rules", [])
         self.enabled = bool(cfg.get("enabled", True))
+        self.min_vehicle_class_confidence = float(cfg.get("min_vehicle_class_confidence", 0.8))
+        if not 0 <= self.min_vehicle_class_confidence <= 1:
+            raise ValueError("classification confidence must be in [0, 1]")
+        self.default_alert_level = cfg.get("default_alert_level", "warning")
+        if self.default_alert_level not in {"info", "warning", "critical"}:
+            raise ValueError("invalid enforcement default_alert_level")
         self._zones = {}
         for zone in cfg.get("zones", []):
             geometry = zone.get("geometry_enu_m") or zone.get("geometry")
@@ -36,8 +43,13 @@ class EnforcementDetectionNode:
         self._max_observation_gap = float(config.get("tracking_node", {}).get("max_frame_gap_sec", 0.5))
         self._last_timestamp: float | None = None
 
-    @staticmethod
-    def _vehicle_class(track) -> str:
+    def _vehicle_class(self, track) -> str:
+        try:
+            confidence = float(getattr(track, "vehicle_class_confidence", None))
+        except (TypeError, ValueError):
+            return "unknown"
+        if not math.isfinite(confidence) or not self.min_vehicle_class_confidence <= confidence <= 1:
+            return "unknown"
         name = str(getattr(track, "yolo_class_name", "") or "").strip().lower()
         if not name or name.isdecimal() or name in {"unknown", "none", "nan"}:
             return "unknown"
@@ -61,6 +73,11 @@ class EnforcementDetectionNode:
             "matched_facts": facts,
             "exclusion_result": {},
         }
+        result.update(enforcement_spatial_output(track, timestamp, zone.get("name") or zone["id"]))
+        result["alert_level"] = (rule.get("definition") or {}).get("alert_level", self.default_alert_level)
+        if result["alert_level"] not in {"info", "warning", "critical"}:
+            raise ValueError("invalid enforcement rule alert_level")
+        result["platform_linkage"] = {"status": "pending_ingest", "source_event_id": result["source_event_id"]}
         if rule["clue_type"] == "speed_observation":
             result.update({
                 "video_speed_kmh": facts["speed_kmh"],

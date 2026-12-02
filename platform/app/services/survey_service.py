@@ -6,6 +6,7 @@ import asyncio
 import hashlib
 import io
 import json
+import os
 import uuid
 from datetime import UTC, datetime
 from pathlib import Path
@@ -16,6 +17,7 @@ from reportlab.lib.pagesizes import A4
 from reportlab.lib.utils import ImageReader
 from reportlab.pdfbase import pdfmetrics
 from reportlab.pdfbase.cidfonts import UnicodeCIDFont
+from reportlab.pdfbase.ttfonts import TTFont
 from reportlab.pdfgen import canvas
 from sqlalchemy import func, select, update
 from sqlalchemy.ext.asyncio import AsyncSession
@@ -37,6 +39,7 @@ from app.models.survey import (
     SurveyReport,
     SurveyTask,
 )
+from app.services.event_keyframe_archive import ARCHIVED, PENDING, read_archived_keyframe
 from app.services.survey_capture import process_event_keyframe, process_mp4_telemetry
 from app.services.survey_geometry import calculate_measurement
 from app.services.survey_storage import (
@@ -377,9 +380,7 @@ class SurveyService:
         original = await self.session.get(EvidenceItem, reference["id"])
         if original is None or not str(original.media_type).startswith("image/"):
             raise LookupError("event keyframe evidence not found")
-        evidence_status = self._evidence_reference_status(original)
-        if evidence_status != "verified":
-            raise ValueError(f"event keyframe evidence is {evidence_status}")
+        original_content = await asyncio.to_thread(self._verified_evidence_content, original)
         metadata = original.item_metadata or {}
         timestamp_sec = metadata.get("frame_timestamp_sec")
         if timestamp_sec is None:
@@ -412,7 +413,10 @@ class SurveyService:
             [*settings.survey_asset_roots, settings.survey_storage_dir],
             platform_dir,
         )
-        source_image = await asyncio.to_thread(self._resolve_evidence_path(original).read_bytes)
+        source_image = (
+            original_content if isinstance(original_content, bytes)
+            else await asyncio.to_thread(original_content.read_bytes)
+        )
         processed = await asyncio.to_thread(
             process_event_keyframe,
             source_image,
@@ -459,12 +463,21 @@ class SurveyService:
         )
         self.session.add(package)
         await self.session.flush()
+        linked_backend = original.storage_backend
+        if linked_backend == ARCHIVED:
+            stored_original = await asyncio.to_thread(self.storage.ingest_bytes, source_image)
+            if not await asyncio.to_thread(
+                self.storage.verify, stored_original.storage_key, original.sha256, original.size_bytes
+            ):
+                raise RuntimeError("event survey original failed local verification")
+        if linked_backend in {ARCHIVED, PENDING}:
+            linked_backend = "managed"
         linked_original = EvidenceItem(
             id=_identifier("EVI"),
             package_id=package.id,
             task_id=task.id,
             kind="event_original_frame",
-            storage_backend=original.storage_backend,
+            storage_backend=linked_backend,
             storage_key=original.storage_key,
             sha256=original.sha256,
             media_type=original.media_type,
@@ -1152,16 +1165,23 @@ class SurveyService:
         await self.session.delete(annotation)
         await self._audit(actor_id, "survey.annotation.deleted", "scene_annotation", annotation_id, before=before)
 
-    async def evidence_item(self, evidence_id: str, actor_id: int | None, role: str) -> tuple[EvidenceItem, Path]:
+    def _verified_evidence_content(self, item: EvidenceItem) -> Path | bytes:
+        if item.storage_backend == ARCHIVED:
+            return read_archived_keyframe(item)
+        status = self._evidence_reference_status(item)
+        if status != "verified":
+            raise RuntimeError(f"evidence reference is {status}")
+        return self._resolve_evidence_path(item)
+
+    async def evidence_item(
+        self, evidence_id: str, actor_id: int | None, role: str
+    ) -> tuple[EvidenceItem, Path | bytes]:
         item = await self.session.get(EvidenceItem, evidence_id)
         if item is None:
             raise LookupError("evidence item not found")
         if item.task_id:
             await self._task(item.task_id, actor_id, role)
-        status = self._evidence_reference_status(item)
-        if status != "verified":
-            raise RuntimeError(f"evidence reference is {status}")
-        return item, self._resolve_evidence_path(item)
+        return item, await asyncio.to_thread(self._verified_evidence_content, item)
 
     @staticmethod
     def _annotated_bev(source: bytes, measurements: list[dict]) -> bytes:
@@ -1223,13 +1243,21 @@ class SurveyService:
     @staticmethod
     def _report_pdf(payload: dict, annotated_images: list[bytes] | None = None) -> bytes:
         buffer = io.BytesIO()
-        pdfmetrics.registerFont(UnicodeCIDFont("STSong-Light"))
+        font_name = "STSong-Light"
+        font_path = os.environ.get("SURVEY_REPORT_FONT_PATH")
+        if not font_path and Path("/Library/Fonts/Arial Unicode.ttf").is_file():
+            font_path = "/Library/Fonts/Arial Unicode.ttf"
+        if font_path:
+            font_name = "SurveyUnicode"
+            pdfmetrics.registerFont(TTFont(font_name, font_path))
+        else:
+            pdfmetrics.registerFont(UnicodeCIDFont(font_name))
         document = canvas.Canvas(buffer, pagesize=A4)
         width, height = A4
         document.setTitle(f"无人机辅助事故现场测绘报告 {payload['task']['id']}")
-        document.setFont("STSong-Light", 18)
+        document.setFont(font_name, 18)
         document.drawString(48, height - 56, "无人机辅助事故现场测绘报告")
-        document.setFont("STSong-Light", 9)
+        document.setFont(font_name, 9)
         document.drawString(48, height - 76, "技术复核成果 · 不替代法定事故责任认定、人工签章或案件归档")
         y = height - 112
         for label, value in [
@@ -1239,7 +1267,7 @@ class SurveyService:
             ("质量状态", payload["task"]["quality"]),
             ("生成时间", payload["generated_at"]),
         ]:
-            document.setFont("STSong-Light", 10)
+            document.setFont(font_name, 10)
             document.drawString(48, y, f"{label}：{value}")
             y -= 18
         for index, annotated_image in enumerate(annotated_images or [], start=1):
@@ -1249,9 +1277,9 @@ class SurveyService:
             target_height = min(260, target_width * image_height / image_width)
             if y - target_height < 80:
                 document.showPage()
-                document.setFont("STSong-Light", 13)
+                document.setFont(font_name, 13)
                 y = height - 56
-            document.setFont("STSong-Light", 12)
+            document.setFont(font_name, 12)
             document.drawString(48, y, f"测绘标注图 {index}")
             y -= 16
             document.drawImage(
@@ -1265,19 +1293,54 @@ class SurveyService:
             )
             y -= target_height + 22
         y -= 10
-        document.setFont("STSong-Light", 13)
+        document.setFont(font_name, 13)
         document.drawString(48, y, "量算清单")
         y -= 24
-        document.setFont("STSong-Light", 9)
+        document.setFont(font_name, 9)
         for item in payload["measurements"]:
             line = f"{item['id']}  {item.get('category') or item['geometry_type']}  {item['display_value']}  {item['quality_status']}"
             document.drawString(58, y, line[:88])
             y -= 16
             if y < 72:
                 document.showPage()
-                document.setFont("STSong-Light", 9)
+                document.setFont(font_name, 9)
                 y = height - 56
-        document.setFont("STSong-Light", 8)
+        action_labels = {
+            "survey.task.created": "创建任务", "survey.task.start_precheck": "开始核验",
+            "survey.task.complete_precheck": "完成核验", "survey.task.select_batch": "选择采集批次",
+            "survey.measurement.saved": "保存量算", "survey.annotation.created": "创建场景标注",
+            "survey.annotation.updated": "修订场景标注", "survey.annotation.deleted": "删除场景标注",
+            "survey.task.submit_review": "提交技术复核", "survey.task.return": "退回修订",
+            "survey.task.approve_review": "通过技术复核", "survey.report.generated": "生成报告",
+        }
+        for heading, rows in [("场景标注", payload.get("annotations", [])),
+                              ("复核及修订记录", payload.get("revision_history", []))]:
+            if y < 110:
+                document.showPage()
+                y = height - 56
+            document.setFont(font_name, 12)
+            document.drawString(48, y, heading)
+            y -= 22
+            for row in rows:
+                text = (f"{row['id']} · {row.get('category', '')} · r{row.get('revision', '')}"
+                        if "category" in row else
+                        f"{str(row.get('created_at', ''))[:19]}  操作人 {row.get('actor_id')}  {action_labels.get(row.get('action'), row.get('action'))}  {row.get('reason') or ''}")
+                lines, line = [], ""
+                for char in text.strip():
+                    if line and pdfmetrics.stringWidth(line + char, font_name, 9) > width - 96:
+                        lines.append(line.rstrip())
+                        line = ""
+                    line += char
+                if line.strip():
+                    lines.append(line.rstrip())
+                for line in lines:
+                    if y < 72:
+                        document.showPage()
+                        y = height - 56
+                    document.setFont(font_name, 9)
+                    document.drawString(48, y, line)
+                    y -= 16
+        document.setFont(font_name, 8)
         document.drawString(48, 44, "schema uav.survey-result.v1 · event_type survey_result · quality thresholds unverified")
         document.save()
         return buffer.getvalue()
@@ -1305,7 +1368,8 @@ class SurveyService:
                 select(func.coalesce(func.max(SurveyReport.version), 0)).where(SurveyReport.task_id == task.id)
             )
         ) + 1
-        measurement_frame_ids = {item["frame_id"] for item in measurements}
+        annotations = await self.list_annotations(task.id, actor_id, role)
+        measurement_frame_ids = {item["frame_id"] for item in [*measurements, *annotations]}
         frames = (
             await self.session.execute(
                 select(SurveyFrame)
@@ -1321,7 +1385,8 @@ class SurveyService:
             if bev_item is None or not await asyncio.to_thread(self._verify_evidence, bev_item):
                 raise ValueError(f"BEV evidence integrity check failed for frame {frame.id}")
             bev_source = await asyncio.to_thread(self._resolve_evidence_path(bev_item).read_bytes)
-            annotated = await asyncio.to_thread(self._annotated_bev, bev_source, frame_measurements)
+            frame_annotations = [{**item, "geometry_type": "object"} for item in annotations if item["frame_id"] == frame.id]
+            annotated = await asyncio.to_thread(self._annotated_bev, bev_source, [*frame_measurements, *frame_annotations])
             annotated_stored = await asyncio.to_thread(self.storage.ingest_bytes, annotated)
             annotated_item = await self._evidence(
                 package,
@@ -1348,6 +1413,15 @@ class SurveyService:
                     "sha256": annotated_item.sha256,
                 }
             )
+        target_ids = [task.id] + [item["id"] for item in annotations] + [item["id"] for item in measurements]
+        audit_rows = (await self.session.execute(
+            select(AuditLog).where(AuditLog.target_id.in_(target_ids)).order_by(AuditLog.id)
+        )).scalars().all()
+        revisions = [{"id": row.id, "actor_id": row.actor_id, "action": row.action,
+                      "target_id": row.target_id, "before": row.before_value,
+                      "after": row.after_value, "reason": row.reason,
+                      "created_at": row.created_at.isoformat() if row.created_at else None}
+                     for row in audit_rows]
         payload = {
             "schema_version": "uav.survey-result.v1",
             "event_type": "survey_result",
@@ -1355,6 +1429,8 @@ class SurveyService:
             "generated_at": _now_iso(),
             "task": _task_dict(task),
             "measurements": measurements,
+            "annotations": annotations,
+            "revision_history": revisions,
             "annotated_images": annotated_refs,
             "evidence": [{"id": item.id, "kind": item.kind, "sha256": item.sha256} for item in evidence_rows],
             "quality_statement": "unverified: S3 measurement thresholds are not approved",

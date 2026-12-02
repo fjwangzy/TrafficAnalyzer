@@ -170,12 +170,9 @@ async def test_scheduler_persists_pipeline_eof_and_error_terminal_states():
     source = await orchestrator.create_source_pair(
         "UAV-I2-EOF",
         SourcePairCreate(
-            mode="local",
-            video=SourceInput(
-                source_type="mp4",
-                location="test_videos/inter_xqh/DJI_20260403142902_0001_V小清河北路与水屯路路口.mp4",
-            ),
-            telemetry=SourceInput(source_type="srt", location="test_videos/inter_xqh/telemetry.srt"),
+            mode="realtime",
+            video=SourceInput(source_type="rtsp", location="rtsp://example.test/live"),
+            telemetry=SourceInput(source_type="mqtt", location="mqtt://example.test"),
             set_default=True,
         ),
     )

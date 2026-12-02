@@ -60,6 +60,8 @@ class PipelineLaunchSpec:
     telemetry_time_offset_sec: float | None = None
     telemetry_sync_tolerance_sec: float | None = None
     telemetry_camera_lens_policy: str | None = None
+    recording: dict | None = None
+    detection_features: dict[str, bool] | None = None
 
 
 @dataclass
@@ -168,6 +170,14 @@ class LocalPipelineExecutor:
             "PYTHONUNBUFFERED": "1",
             "PYTHONFAULTHANDLER": "1",
         }
+        for name in tuple(environment):
+            if name.startswith("RUSTFS_"):
+                del environment[name]
+        if spec.detection_features is not None:
+            for key, env_key in (("road", "ROAD_FEATURES_ENABLED"), ("enforcement", "ENFORCEMENT_DETECTION_ENABLED"),
+                                 ("lane_change", "LANE_CHANGE_DETECTION_ENABLED")):
+                environment[env_key] = str(spec.detection_features[key]).lower()
+            environment["ROAD_DETECTION_ENABLED"] = environment["ROAD_FEATURES_ENABLED"]
         if spec.frame_stride is not None:
             environment["FRAME_STRIDE"] = str(spec.frame_stride)
         if spec.runtime_map_bundle is not None:
@@ -182,6 +192,11 @@ class LocalPipelineExecutor:
             )
         else:
             environment.pop("ENFORCEMENT_RUNTIME_SNAPSHOT_JSON", None)
+        environment.pop("RECORDING_CLOCK_JSON", None)
+        if spec.recording is not None:
+            environment["RECORDING_CLOCK_JSON"] = json.dumps({
+                key: spec.recording[key] for key in ("capture_origin_utc", "time_source")
+            })
         environment.pop("RUNTIME_GEO_REGISTRATION_JSON", None)
         return environment
 

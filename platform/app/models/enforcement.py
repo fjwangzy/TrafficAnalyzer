@@ -16,9 +16,10 @@ from sqlalchemy import (
     UniqueConstraint,
     func,
 )
-from sqlalchemy.orm import Mapped, mapped_column
+from sqlalchemy.orm import Mapped, mapped_column, relationship
 
 from app.core.database import Base
+from app.models.survey import AiEvent, EvidencePackage
 
 
 class EnforcementZone(Base):
@@ -86,6 +87,8 @@ class EnforcementClue(Base):
     evidence_package_id: Mapped[str | None] = mapped_column(ForeignKey("uav_evidence_packages.id"), nullable=True)
     evidence_integrity_status: Mapped[str] = mapped_column(String(24), nullable=False, default="unverified")
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now(), nullable=False)
+    event: Mapped[AiEvent] = relationship()
+    evidence_package: Mapped[EvidencePackage | None] = relationship()
 
 
 class EnforcementReviewAudit(Base):

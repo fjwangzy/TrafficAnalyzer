@@ -72,7 +72,7 @@ class DashboardReadModel:
 
             conflicts = (await session.execute(
                 select(ConflictEvent)
-                .where(ConflictEvent.occurred_at >= window_start, ConflictEvent.occurred_at <= now)
+                .where(ConflictEvent.superseded_at.is_(None), ConflictEvent.occurred_at >= window_start, ConflictEvent.occurred_at <= now)
                 .order_by(ConflictEvent.occurred_at.desc())
                 .limit(500)
             )).scalars().all()

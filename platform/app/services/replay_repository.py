@@ -18,9 +18,10 @@ from app.models.replay_v2 import (
     ReplayV2Maneuver,
     ReplayV2Mission,
     ReplayV2TrackEvent,
+    ReplayV2TrackGroup,
     ReplayV2TrackPoint,
     ReplayV2TrackRelation,
-    ReplayV2TrackGroup,
+    replay_time_quality,
 )
 
 _CARDINAL_LABELS = {"east": "东", "south": "南", "west": "西", "north": "北"}
@@ -59,6 +60,7 @@ class ReplayRepository(Protocol):
         yolo_class_id: int | None,
         turn_behavior: str | None,
         movement_key: str | None,
+        window_start_ms: int | None = None,
     ) -> dict: ...
 
 
@@ -84,6 +86,7 @@ def _mission_summary(mission: dict) -> dict:
         "available_start_ms": int(mission.get("available_start_ms") or 0),
         "available_end_ms": int(mission.get("available_end_ms", mission.get("duration_ms")) or 0),
         "started_at": mission.get("started_at"),
+        "time_quality": replay_time_quality(mission.get("algorithm_versions")),
         "duration_ms": int(mission.get("duration_ms") or 0),
         "coordinate_coverage_ratio": float(mission.get("coordinate_coverage_ratio") or 0.0),
         "journey_count": int(mission.get("journey_count", len(journeys))),
@@ -379,6 +382,7 @@ class InMemoryReplayRepository:
         yolo_class_id: int | None = None,
         turn_behavior: str | None = None,
         movement_key: str | None = None,
+        window_start_ms: int | None = None,
     ) -> dict:
         mission = self._missions.get(mission_id)
         if mission is None or mission.get("inter_id") != intersection_id:
@@ -387,7 +391,7 @@ class InMemoryReplayRepository:
             raise LookupError("Mission is not sealed")
         duration_ms = int(mission.get("duration_ms") or 0)
         cursor_ms = min(max(cursor_ms, 0), duration_ms)
-        start_ms = max(0, cursor_ms - max(window_ms, 0))
+        start_ms = min(cursor_ms, max(0, window_start_ms)) if window_start_ms is not None else max(0, cursor_ms - max(window_ms, 0))
         end_ms = cursor_ms
         anchor_after = _decode_page_after(page_after)
         matching_journeys = [
@@ -489,7 +493,8 @@ class PostgresReplayRepository:
             .scalar_subquery()
         )
         statement = select(ReplayV2Mission, actual, groups, first, last).where(
-            ReplayV2Mission.inter_id == intersection_id
+            ReplayV2Mission.inter_id == intersection_id,
+            ReplayV2Mission.status != "superseded"
         )
         if not include_incomplete:
             statement = statement.where(
@@ -533,6 +538,7 @@ class PostgresReplayRepository:
                 select(ReplayV2Mission).where(
                     ReplayV2Mission.id == mission_id,
                     ReplayV2Mission.inter_id == intersection_id,
+                    ReplayV2Mission.status != "superseded",
                 )
             )
             if mission is None:
@@ -697,7 +703,8 @@ class PostgresReplayRepository:
 
         duration_ms = int(mission.duration_ms or 0)
         cursor_ms = min(max(int(kwargs["cursor_ms"]), 0), duration_ms)
-        start_ms = max(0, cursor_ms - max(int(kwargs["window_ms"]), 0))
+        absolute_start = kwargs.get("window_start_ms")
+        start_ms = min(cursor_ms, max(0, int(absolute_start))) if absolute_start is not None else max(0, cursor_ms - max(int(kwargs["window_ms"]), 0))
         max_points = int(kwargs["max_points"])
         page_rows = []
         if matching_by_track:

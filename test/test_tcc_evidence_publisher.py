@@ -70,7 +70,7 @@ def test_publishes_tcc_only_after_saving_exact_show_output(tmp_path):
 
     assert len(publisher.records) == 1
     topic, envelope, durable = publisher.records[0]
-    assert topic == "uav_conflicts_7"
+    assert topic == "uav_conflicts"
     assert durable is True
     assert envelope["data"]["evidence_status"] == "complete"
     assert [item["kind"] for item in envelope["data"]["evidence_files"]] == [
@@ -83,7 +83,7 @@ def test_publishes_tcc_only_after_saving_exact_show_output(tmp_path):
     assert np.array_equal(frame_element.frame_result, detector_output)
 
 
-def test_replay_v2_tcc_uses_shadow_conflict_topic(tmp_path, monkeypatch):
+def test_replay_v2_tcc_uses_fixed_conflict_topic(tmp_path, monkeypatch):
     monkeypatch.setenv("TRAJECTORY_STORAGE_PROFILE", "replay_v2")
     monkeypatch.setenv("SOURCE_PROFILE_ID", "SRC-REPLAY-1")
 
@@ -93,7 +93,7 @@ def test_replay_v2_tcc_uses_shadow_conflict_topic(tmp_path, monkeypatch):
         storage_root=tmp_path,
     )
 
-    assert node.conflicts_topic == "uav_replay_v2_conflicts_SRC-REPLAY-1"
+    assert node.conflicts_topic == "uav_conflicts"
 
 
 def test_publishes_incomplete_tcc_when_event_output_write_fails(tmp_path):

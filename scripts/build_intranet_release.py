@@ -142,6 +142,8 @@ def render_deployment_compose(target, *, bundled_database=False, app_source=Fals
             if mount.get("read_only"):
                 mount.setdefault("bind", {})["create_host_path"] = False
 
+    optional_defaults = {"PIPELINE_IMGSZ": "960", "MONITORING_STRATEGY_ENABLED": "false"}
+
     def restore(value):
         if isinstance(value, dict):
             return {key: restore(item) for key, item in value.items()}
@@ -149,8 +151,8 @@ def render_deployment_compose(target, *, bundled_database=False, app_source=Fals
             return [restore(item) for item in value]
         if isinstance(value, str):
             for name, sentinel in sorted(fake.items(), key=lambda item: -len(item[1])):
-                # The private .env may omit this inherited numeric setting.
-                expression = "${PIPELINE_IMGSZ:-960}" if name == "PIPELINE_IMGSZ" else "${" + name + "}"
+                suffix = f":-{optional_defaults[name]}" if name in optional_defaults else ""
+                expression = "${" + name + suffix + "}"
                 value = value.replace(sentinel, expression)
         return value
 

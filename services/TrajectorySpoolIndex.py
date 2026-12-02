@@ -175,3 +175,84 @@ class DiskHashes:
     def close(self):
         self.db.commit()
         self.db.close()
+
+
+class PointBlocks:
+    """Disposable, append-only index. PacketJournal remains the durable authority."""
+
+    def __init__(self, root):
+        self.path = Path(root) / 'trajectory-points.blocks'
+        self.stream = self.path.open('x+b')
+        self.heads = {}
+
+    def append_batch(self, values):
+        import hashlib
+        import struct
+
+        boundary = self.stream.seek(0, 2)
+        heads = dict(self.heads)
+        normalized = []
+        try:
+            for value in values:
+                track = value['track_id']
+                block = {**value, 'previous': heads.get(track)}
+                payload = json.dumps(block, allow_nan=False, separators=(',', ':')).encode()
+                # Feed the tail cache from the same normalized bytes as disk.
+                normalized.append(json.loads(payload)['arrays'])
+                offset = self.stream.tell()
+                self.stream.write(struct.pack('!Q', len(payload)))
+                self.stream.write(hashlib.sha256(payload).digest())
+                self.stream.write(payload)
+                heads[track] = offset
+            self.stream.flush()
+        except BaseException:
+            self.stream.seek(boundary)
+            self.stream.truncate()
+            raise
+        self.heads = heads
+        return normalized
+
+    def records(self, track):
+        import hashlib
+        import struct
+
+        offsets = []
+        offset = self.heads.get(track)
+        while offset is not None:
+            self.stream.seek(offset)
+            header = self.stream.read(40)
+            if len(header) != 40:
+                raise ValueError('truncated point block')
+            size = struct.unpack('!Q', header[:8])[0]
+            # A derived index cannot claim bytes outside its actual file.
+            if size > self.path.stat().st_size - offset - 40:
+                raise ValueError('invalid point block size')
+            payload = self.stream.read(size)
+            if hashlib.sha256(payload).digest() != header[8:]:
+                raise ValueError('point block checksum mismatch')
+            block = json.loads(payload)
+            if block['track_id'] != track:
+                raise ValueError('point block identity mismatch')
+            offsets.append(block)
+            previous = block['previous']
+            if previous is not None and previous >= offset:
+                raise ValueError('point block pointer must move backwards')
+            offset = previous
+        yield from reversed(offsets)
+
+    def close(self):
+        self.stream.close()
+
+
+class BlockArray(DiskArray):
+    """DiskArray's frozen tail and slice contract backed by combined point blocks."""
+
+    def _query(self, sql, parameters):
+        for block in self.db.records(self.track):
+            values = block['arrays'][self.field]
+            if sql.startswith('SELECT payload'):
+                yield (json.dumps(values),)
+            else:
+                start, stop = parameters[3], parameters[2]
+                if block['start'] < stop and block['start'] + len(values) > start:
+                    yield block['start'], json.dumps(values)

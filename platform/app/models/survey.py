@@ -237,6 +237,7 @@ class AiEvent(Base):
     review_reason: Mapped[str | None] = mapped_column(Text, nullable=True)
     reviewed_by: Mapped[int | None] = mapped_column(ForeignKey("uav_users.id"), nullable=True)
     reviewed_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    superseded_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
     occurred_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
     inter_id: Mapped[str | None] = mapped_column(String(100), nullable=True)
     road_data_version: Mapped[str | None] = mapped_column(String(100), nullable=True)

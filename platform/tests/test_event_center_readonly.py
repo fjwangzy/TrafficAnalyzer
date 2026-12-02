@@ -55,7 +55,8 @@ async def test_conflict_filters_are_applied_before_database_limit():
         for sql in _Session.statements
         if "FROM uav_conflict_events" in sql and "uav_conflict_reviews" not in sql
     )
-    assert "WHERE uav_conflict_events.inter_id" in conflict_sql
+    assert "uav_conflict_events.inter_id =" in conflict_sql
+    assert "uav_conflict_events.superseded_at IS NULL" in conflict_sql
     assert "uav_conflict_events.source_profile_id" in conflict_sql
     assert "uav_conflict_events.mission_id" in conflict_sql
     assert not any("FROM uav_ai_events" in sql for sql in _Session.statements)

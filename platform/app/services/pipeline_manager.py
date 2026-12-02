@@ -393,6 +393,26 @@ class PipelineManager:
         )
         return pipeline
 
+    async def preflight_recording(self, video_src: str, telemetry_file_path: str | None) -> None:
+        self._ensure_capacity()
+        self._validate_video_source(video_src)
+        self._validate_support_file(
+            telemetry_file_path, (".srt", ".json", ".txt"), roots=self._asset_roots()
+        )
+        from utils_local.kafka_security import kafka_security_options
+        from utils_local.kafka_topic_preflight import check_fixed_topics
+
+        security = kafka_security_options({
+            "KAFKA_SECURITY_PROTOCOL": settings.kafka_security_protocol,
+            "KAFKA_SASL_MECHANISM": settings.kafka_sasl_mechanism,
+            "KAFKA_SASL_USERNAME": settings.kafka_sasl_username,
+            "KAFKA_SASL_PASSWORD": settings.kafka_sasl_password,
+        })
+        try:
+            await asyncio.to_thread(check_fixed_topics, self._kafka_bootstrap, security)
+        except Exception as exc:
+            raise ValueError("recording cannot start before Kafka Topics are ready") from exc
+
     async def start_pipeline(
         self,
         drone_id: str,
@@ -405,6 +425,7 @@ class PipelineManager:
         telemetry_time_offset_sec: float | None = None,
         telemetry_sync_tolerance_sec: float | None = None,
         telemetry_camera_lens_policy: str | None = None,
+        recording: dict | None = None,
         kafka_bootstrap: str | None = None,
         topic_name: str | None = None,
         mission_id: str | None = None,
@@ -415,6 +436,7 @@ class PipelineManager:
         quality_status: str = "unverified",
         tracking_profile: str = "hover_cruise_v1",
         frame_stride: int | None = None,
+        detection_features: dict[str, bool] | None = None,
     ) -> PipelineInstance:
         """Start a new detection pipeline process.
 
@@ -458,6 +480,13 @@ class PipelineManager:
         topic_name = self._topic_for_runtime(topic_name, camera_id, source_profile_id)
         video_stream_url = detector_video_stream_url(video_port, self._video_public_base)
 
+        features = dict(detection_features or settings.detection_features())
+        features["road"] = features["road"] and settings.road_features_enabled
+        if not features["road"]:
+            runtime_map_bundle = None
+            road_context_status = "missing"
+        if not features["enforcement"]:
+            enforcement_snapshot = None
         pipeline = PipelineInstance(
             pipeline_id=pipeline_id,
             drone_id=drone_id,
@@ -497,6 +526,7 @@ class PipelineManager:
             tracking_profile=tracking_profile,
             runtime_map_bundle=runtime_map_bundle,
             enforcement_snapshot=enforcement_snapshot,
+            detection_features=features,
             frame_stride=resolved_frame_stride,
             kafka_bootstrap=kafka_bootstrap or self._kafka_bootstrap,
             telemetry_source=telemetry_source,
@@ -504,6 +534,7 @@ class PipelineManager:
             telemetry_time_offset_sec=telemetry_time_offset_sec,
             telemetry_sync_tolerance_sec=telemetry_sync_tolerance_sec,
             telemetry_camera_lens_policy=telemetry_camera_lens_policy,
+            recording=recording,
         )
 
         try:

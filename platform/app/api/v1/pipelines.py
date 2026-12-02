@@ -2,12 +2,17 @@
 import logging
 
 from fastapi import APIRouter, HTTPException, Request
+from fastapi.encoders import jsonable_encoder
+from urllib.parse import urlsplit
 from pydantic import BaseModel, Field
 
 from app.core.pipeline_options import (
     MAX_USER_FRAME_STRIDE,
     MIN_FRAME_STRIDE,
 )
+from app.core.config import settings
+from app.schemas.mission import MissionCreate
+from app.services.mission_orchestrator import MissionError
 from app.services.pipeline_manager import redact_video_source
 from app.services.runtime_capabilities import capability_report_from_runtime_quality
 
@@ -56,7 +61,7 @@ async def _audit(
 
 
 def _audit_payload(body: BaseModel) -> dict:
-    payload = body.model_dump(mode="json")
+    payload = body.model_dump(mode="json", exclude={"confirmation_token"})
     video_src = payload.get("video_src")
     if isinstance(video_src, str):
         payload["video_src"] = redact_video_source(video_src)
@@ -85,6 +90,7 @@ class PipelineCreateRequest(BaseModel):
         default=None,
         description="Telemetry file path for offline replay",
     )
+    confirmation_token: str | None = Field(default=None, pattern=r"^[0-9a-f]{64}$")
     telemetry_time_offset_sec: float | None = Field(default=None, ge=-86400, le=86400)
     telemetry_sync_tolerance_sec: float | None = Field(default=None, gt=0, le=60)
     tracking_profile: str = Field(
@@ -230,9 +236,43 @@ async def start_pipeline(body: PipelineCreateRequest, request: Request):
         body.intersection_id,
         _audit_payload(body),
     )
+    if not urlsplit(body.video_src).scheme:
+        orchestrator = getattr(request.app.state, "mission_orchestrator", None)
+        if orchestrator is None:
+            raise HTTPException(status_code=503, detail="MissionOrchestrator unavailable")
+        if body.confirmation_token and actor.get("role") != "admin":
+            raise HTTPException(status_code=403, detail="Administrator role required to replace recording results")
+        try:
+            actor_id = int(actor["sub"]) if actor.get("sub") else None
+            mission = await orchestrator.create_manual_mission(
+                MissionCreate(
+                    drone_id=body.drone_id, inter_id=body.intersection_id, source_profile_id="direct",
+                    road_data_version=body.road_data_version, map_version_id=body.map_version_id,
+                    tracking_profile=body.tracking_profile, frame_stride=body.frame_stride,
+                    confirmation_token=body.confirmation_token,
+                ),
+                actor_id,
+                direct=body.model_dump(mode="json", include={
+                    "video_src", "telemetry_source", "telemetry_file_path",
+                    "telemetry_time_offset_sec", "telemetry_sync_tolerance_sec",
+                }),
+            )
+        except MissionError as exc:
+            raise HTTPException(
+                status_code=exc.status_code,
+                detail=jsonable_encoder({"code": exc.code, "message": exc.detail, **exc.context}),
+            ) from exc
+        pipeline = pm.get_pipeline(mission["pipeline_id"]) if mission["pipeline_id"] else None
+        if pipeline is None:
+            raise HTTPException(status_code=409, detail={
+                "code": mission["reason_code"] or "recording_starting",
+                "mission_id": mission["id"],
+                "message": mission["error_message"] or "Recording Mission is starting",
+            })
+        return pipeline.to_dict()
     try:
         context = None
-        if body.map_version_id or body.road_data_version:
+        if settings.detection_features()["road"] and (body.map_version_id or body.road_data_version):
             if not body.map_version_id or not body.road_data_version:
                 raise ValueError("map_version_id and road_data_version must be supplied together")
             road_context = getattr(request.app.state, "road_context", None)

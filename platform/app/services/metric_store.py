@@ -7,7 +7,6 @@ single-transaction boundary required by ADR-019.
 
 from __future__ import annotations
 
-import base64
 import hashlib
 import json
 import re
@@ -23,6 +22,8 @@ from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 from app.core.config import settings
+from app.services.recording_results import is_superseded, recording_write_lock
+
 from app.models.enforcement import EnforcementClue
 from app.models.metrics import (
     ConflictEvent,
@@ -36,6 +37,7 @@ from app.models.metrics import (
 from app.models.mission import MessageDeadLetter, MessageInbox, PipelineRecord
 from app.models.survey import AiEvent, EvidenceItem, EvidencePackage
 from app.services.runtime_capabilities import capability_report_from_stats
+from app.services.event_keyframe_archive import new_event_keyframe_backend, register_event_snapshot
 from app.services.survey_storage import ContentAddressedStore
 from app.services.trajectory_analysis import build_trajectory_analysis
 
@@ -330,13 +332,14 @@ class PostgresMetricStoreAdapter:
             async with self._sessions() as session:
                 inbox = await self._find_inbox(session, normalized["source_system"], normalized["message_id"])
                 if inbox and inbox.payload_hash == payload_hash:
+                    retired = await is_superseded(session, normalized["data"])
                     return PersistResult(
                         True,
                         inbox.message_id,
                         normalized["msg_type"],
                         normalized,
-                        tuple(inbox.fact_references or ()),
-                        inbox.dispatch_status,
+                        tuple(inbox.fact_references or ()) if not retired else (),
+                        "dispatched" if retired else inbox.dispatch_status,
                     )
             raise
 
@@ -345,6 +348,8 @@ class PostgresMetricStoreAdapter:
     ) -> PersistResult:
         async with self._sessions() as session:
             async with session.begin():
+                await recording_write_lock(session)
+                retired = await is_superseded(session, normalized["data"])
                 inbox = await self._find_inbox(
                     session, normalized["source_system"], normalized["message_id"], for_update=True
                 )
@@ -359,8 +364,8 @@ class PostgresMetricStoreAdapter:
                         inbox.message_id,
                         normalized["msg_type"],
                         normalized,
-                        tuple(inbox.fact_references or ()),
-                        inbox.dispatch_status,
+                        tuple(inbox.fact_references or ()) if not retired else (),
+                        "dispatched" if retired else inbox.dispatch_status,
                     )
 
                 inbox = MessageInbox(
@@ -377,8 +382,12 @@ class PostgresMetricStoreAdapter:
                     fact_references=[],
                 )
                 session.add(inbox)
-                references = self._add_facts(session, envelope, normalized)
-                await self._update_pipeline_runtime(session, normalized)
+                references = []
+                if retired:
+                    inbox.dispatch_status = "dispatched"
+                else:
+                    references = self._add_facts(session, envelope, normalized)
+                    await self._update_pipeline_runtime(session, normalized)
                 inbox.status = "processed"
                 inbox.fact_references = references
                 inbox.processed_at = datetime.now(UTC)
@@ -389,7 +398,7 @@ class PostgresMetricStoreAdapter:
                 normalized["msg_type"],
                 normalized,
                 tuple(references),
-                "pending",
+                "dispatched" if retired else "pending",
             )
 
     async def mark_dispatched(self, source_system: str, message_id: str) -> None:
@@ -586,6 +595,13 @@ class PostgresMetricStoreAdapter:
 
     def _add_enforcement_clue(self, session: AsyncSession, envelope: MessageEnvelope, value: dict[str, Any]) -> list[str]:
         data = value["data"]
+        from pydantic import ValidationError
+
+        from app.schemas.enforcement import ClueOutputDetails
+        try:
+            ClueOutputDetails.model_validate(data)
+        except ValidationError as exc:
+            raise MetricContractError("invalid enforcement output details") from exc
         source_event_id = str(data.get("source_event_id") or "")
         track_id = str(data.get("track_id") or "")
         vehicle_class = str(data.get("vehicle_class") or "")
@@ -602,11 +618,12 @@ class PostgresMetricStoreAdapter:
         fact_id = hashlib.sha256(f"enforcement:{value['message_id']}".encode()).hexdigest()[:40]
         evidence_files = data.pop("evidence_files", None)
         evidence_package_id = None
+        package = None
         evidence_status = "missing"
         references: list[str] = []
         if evidence_files is not None:
             try:
-                if not isinstance(evidence_files, list) or tuple(
+                if not isinstance(evidence_files, list) or len(evidence_files) != len(ENFORCEMENT_EVIDENCE_KINDS) or tuple(
                     item.get("kind") for item in evidence_files if isinstance(item, dict)
                 ) != ENFORCEMENT_EVIDENCE_KINDS:
                     raise ValueError("invalid_evidence_kinds")
@@ -621,7 +638,7 @@ class PostgresMetricStoreAdapter:
                         or item.get("media_type") != "image/jpeg"
                         or re.fullmatch(r"objects/[0-9a-f]{2}/[0-9a-f]{64}", storage_key) is None
                         or re.fullmatch(r"[0-9a-f]{64}", sha256) is None
-                        or not storage_key.endswith(sha256)
+                        or storage_key != f"objects/{sha256[:2]}/{sha256}"
                         or size_bytes is None or size_bytes <= 0
                         or not storage.verify(storage_key, sha256, size_bytes)
                     ):
@@ -638,7 +655,7 @@ class PostgresMetricStoreAdapter:
                     evidence_id = hashlib.sha256(f"enforcement-frame:{item['kind']}:{fact_id}".encode()).hexdigest()[:40]
                     session.add(EvidenceItem(
                         id=evidence_id, package_id=evidence_package_id, package=package, task_id=None,
-                        kind=item["kind"], storage_backend="managed", storage_key=item["storage_key"],
+                        kind=item["kind"], storage_backend=new_event_keyframe_backend(), storage_key=item["storage_key"],
                         sha256=item["sha256"], media_type="image/jpeg", size_bytes=item["size_bytes"],
                         item_metadata={"width": item.get("width"), "height": item.get("height"),
                                        "frame_timestamp_sec": (value.get("source_time_raw") or {}).get("frame_timestamp_sec")},
@@ -648,14 +665,15 @@ class PostgresMetricStoreAdapter:
             except (OSError, TypeError, ValueError) as exc:
                 data["evidence_error"] = str(exc)
         data["evidence_integrity_status"] = evidence_status
-        session.add(AiEvent(
+        event = AiEvent(
             id=fact_id, source_system=SOURCE_SYSTEM, source_event_id=source_event_id,
             idempotency_key=value["message_id"], event_type="enforcement_clue", review_status="pending",
             review_revision=1, occurred_at=value["occurred_at"],
             inter_id=value.get("inter_id") or value.get("intersection_id"),
             road_data_version=value.get("road_data_version"), quality_status=value["quality_status"],
             payload_hash=_json_hash(data), delivery_status="blocked", payload=_json_safe(data),
-        ))
+        )
+        session.add(event)
         session.add(EnforcementClue(
             event_id=fact_id, event_revision=1, track_id=track_id, vehicle_class=vehicle_class,
             class_confidence=_float(data.get("class_confidence")),
@@ -667,56 +685,13 @@ class PostgresMetricStoreAdapter:
             video_speed_uncertainty=_float(data.get("video_speed_uncertainty")),
             radar_speed_kmh=None, radar_device_id=None, radar_metadata={}, fused_speed_kmh=None,
             fusion_method=None, evidence_package_id=evidence_package_id, evidence_integrity_status=evidence_status,
+            event=event, evidence_package=package,
         ))
         return [f"uav_ai_events:{fact_id}", *references]
 
     def _add_stats(self, session: AsyncSession, envelope: MessageEnvelope, value: dict[str, Any]) -> list[str]:
         data = value["data"]
-        snapshot_encoded = data.pop("event_snapshot_jpeg", None)
-        snapshot_width = data.pop("event_snapshot_width", None)
-        snapshot_height = data.pop("event_snapshot_height", None)
-        evidence_references: list[str] = []
-        if snapshot_encoded:
-            try:
-                snapshot = base64.b64decode(snapshot_encoded, validate=True)
-                stored = ContentAddressedStore(settings.survey_storage_dir).ingest_bytes(snapshot)
-                candidate_id = hashlib.sha256(
-                    f"stats-evidence:{value['message_id']}".encode()
-                ).hexdigest()[:40]
-                package_id = hashlib.sha256(
-                    f"stats-package:{value['message_id']}".encode()
-                ).hexdigest()[:40]
-                package = EvidencePackage(
-                    id=package_id,
-                    task_id=None,
-                    owner_type="ai_event_candidate",
-                    owner_id=value["message_id"],
-                    source_event_id=value["message_id"],
-                    integrity_status="hash_verified",
-                    manifest_hash=stored.sha256,
-                )
-                session.add(EvidenceItem(
-                    id=candidate_id,
-                    package_id=package_id,
-                    package=package,
-                    task_id=None,
-                    kind="event_keyframe",
-                    storage_backend="managed",
-                    storage_key=stored.storage_key,
-                    sha256=stored.sha256,
-                    media_type="image/jpeg",
-                    size_bytes=stored.size_bytes,
-                    item_metadata={"width": snapshot_width, "height": snapshot_height},
-                ))
-                data["evidence_refs"] = [{
-                    "id": candidate_id,
-                    "kind": "event_keyframe",
-                    "url": f"/api/v1/survey-evidence/{candidate_id}/content",
-                    "sha256": stored.sha256,
-                }]
-                evidence_references.append(f"uav_evidence_items:{candidate_id}")
-            except (ValueError, TypeError):
-                data["evidence_status"] = "snapshot_decode_failed"
+        evidence_references = register_event_snapshot(session, value, settings.survey_storage_dir)
         common = self._common(envelope, value)
         lineage = self._lineage(data)
         observed_at = value["occurred_at"]
@@ -839,7 +814,13 @@ class PostgresMetricStoreAdapter:
             enu = trajectory_enu[index] if index < len(trajectory_enu) else None
             gcj02 = trajectory_gcj02[index] if index < len(trajectory_gcj02) else None
             pixel = trajectory_px[index] if index < len(trajectory_px) else None
-            point_time = _parse_datetime(enu[2]) if isinstance(enu, list) and len(enu) > 2 else None
+            point_time = None
+            if data.get("recording_capture_time_source") and started_at is not None:
+                media_times = data.get("trajectory_timestamps_sec") or []
+                if index < len(media_times):
+                    point_time = started_at + timedelta(seconds=float(media_times[index]) - float(media_times[0]))
+            elif isinstance(enu, list) and len(enu) > 2:
+                point_time = _parse_datetime(enu[2])
             if point_time is None and index < len(time_offsets):
                 offset = _float(time_offsets[index])
                 if offset is not None and duration_sec is not None:
@@ -897,7 +878,7 @@ class PostgresMetricStoreAdapter:
                         raise ValueError("invalid_media_type")
                     if not re.fullmatch(r"objects/[0-9a-f]{2}/[0-9a-f]{64}", storage_key):
                         raise ValueError("invalid_storage_key")
-                    if not re.fullmatch(r"[0-9a-f]{64}", sha256) or not storage_key.endswith(sha256):
+                    if not re.fullmatch(r"[0-9a-f]{64}", sha256) or storage_key != f"objects/{sha256[:2]}/{sha256}":
                         raise ValueError("invalid_sha256")
                     if size_bytes is None or size_bytes <= 0:
                         raise ValueError("invalid_size")
@@ -945,7 +926,7 @@ class PostgresMetricStoreAdapter:
                         package=package,
                         task_id=None,
                         kind=kind,
-                        storage_backend=item["storage_backend"],
+                        storage_backend=new_event_keyframe_backend(),
                         storage_key=item["storage_key"],
                         sha256=item["sha256"],
                         media_type=item["media_type"],
@@ -1331,6 +1312,7 @@ class PostgresMetricStoreAdapter:
 
         conflict_statement = select(ConflictEvent).where(
             ConflictEvent.inter_id == inter_id,
+            ConflictEvent.superseded_at.is_(None),
             ConflictEvent.occurred_at >= effective_start,
             ConflictEvent.occurred_at <= effective_end,
         )
@@ -1386,6 +1368,7 @@ class PostgresMetricStoreAdapter:
     ) -> list[dict]:
         statement = select(ConflictEvent).where(
             ConflictEvent.inter_id == inter_id,
+            ConflictEvent.superseded_at.is_(None),
             ConflictEvent.occurred_at >= _period_start(period),
         )
         if source_profile_id:
@@ -1421,6 +1404,7 @@ class PostgresMetricStoreAdapter:
                     select(ConflictEvent).where(
                         ConflictEvent.id == event_id,
                         ConflictEvent.inter_id == inter_id,
+                        ConflictEvent.superseded_at.is_(None),
                     ).with_for_update()
                 )).scalar_one_or_none()
                 if row is None:

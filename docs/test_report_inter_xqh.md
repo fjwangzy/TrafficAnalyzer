@@ -1,3 +1,11 @@
+## 2026-12-01 全3间隔回归
+
+同一xqh检测trace，状态/速度/冲突从(1,1,1)改为(3,3,3)：360帧原始轨迹、身份、点数及info字段一致；在线速度和5帧派生类别存在采样差异。306条结束轨迹、11,665源点经完整归档重算全部结果一致。全3本机三worker有效331.04秒显示输出7.58 FPS，Kafka关闭；隔离构造四worker Kafka→PG另行通过。该短trace两侧冲突均0，不作正例验收；相近同车对正例及短暂漏检边界见ANALYTICS_INTERVAL3_REGRESSION_20261201.md。
+
+## 2026-12-01 分模式分析回归
+
+真实xqh 600帧工程回归56 PASS / 0 FAIL / 0 WARN。新旧间隔1固定检测输入360帧业务事实哈希一致；生产关闭换道的本机三进程有效330.97秒显示输出7.06 FPS，Kafka关闭、无地图包，不代表入库吞吐。auto_hover_off候选有61帧关联ID集合差异，不默认启用；冲突按同车对±5处理帧类似事件比较，持续正例降频可匹配、短暂正例仍可能完全漏检，间隔推荐1。两小时长稳按用户要求取消。详见FPS_MODES_VALIDATION_20261201.md。
+
 ## 2026-11-04 .3接收性能修复回归
 
 Mac/MPS真实素材100帧复跑55 PASS / 0 FAIL / 1 WARN，direction_stats为空；未达到历史56/0/0。新缓存/关联成本差分、697项合并回归及ARM64组件测试见FPS_RECEIVER_REGRESSION_20261104.md，不构成UOS/NPU或3 FPS验收。
@@ -968,3 +976,18 @@ Doris公网与API实测、后端399通过/3跳过/10子测试、部署47通过�
 ## 2026-11-05 FPS审计补充
 
 新增真实入口本机四进程资源采集与固定检测输入重放工具。单进程假ACK结果不作端到端FPS；旧tracker/show输入水位不作PG入库证据。SQLite接收端四版本三轮复测及现场未验收项见[FPS_REGRESSION_AUDIT_20261105.md](FPS_REGRESSION_AUDIT_20261105.md)。本次补充不改变原真实素材业务回归历史结论。
+
+## 2026-11-06 当前节点链600帧工程回归
+
+本轮把Phase 6旧组合检测跟踪路径替换为Detection→ImageMotion→GroundTracker→Homography/Motion→FlightGeoReference→PostProjection→TrackerInfo，显式原生MPS；窗口延长到600帧覆盖15秒飞行资格与方向历史，实测56 PASS/0 FAIL/0 WARN。600/600检测/遥测/H、590/600运动补偿，有方向统计输出。旧100帧55/0/1保留，不能把不同窗口冒充原样本回归。证据output/customer-acceptance-20261106/inter-xqh-600.log；非真实精度、现场吞吐或两小时长稳结论。
+
+## 2026-11-13 轨迹车道推断工程回归
+
+在新增独立有界换道历史及轨迹车道带模型后，真实小清河600帧仍56 PASS/0 FAIL/0 WARN；本窗口换道事件0，未把它当作车道推断正例。无路网的字段正例使用3条确定性构造轨迹，经真实Kafka/PG/Replay及页面验证，来源另附CSV。证据output/trajectory-lanes-20261113/inter-xqh-600.log与replay-api.json；正式准确率和现场性能未新增结论。
+
+
+## 2026-12-02 离线检测结果与拍摄时钟
+
+同一 20 秒 MP4＋SRT 片段以原生 MPS 四进程运行两轮，每轮封存 307 条轨迹和 17,353 个采样点。拍摄起点一致，确认后清空第一轮的采样点，旧 Kafka 消息再次消费未产生事实。两轮均无冲突触发，事件时间另有定向用例。
+
+详见 [运行与验收记录](OFFLINE_RECORDING_RESULTS_20261202.md)。

@@ -70,6 +70,8 @@ _DYNAMIC_TRACK_FIELDS = frozenset(
         # Measured on a live corridor run: speeds/heading/observation time change on
         # 24-52% of tracks per frame, so keeping them static re-sends a whole block.
         "avg_speed_kmh",
+        "speed_computed_at",
+        "state_computed_at",
         "speed_kmh",
         "heading_angle",
         "current_observation_timestamp_sec",
@@ -121,7 +123,11 @@ def plain(value):
     if isinstance(value, dict):
         return {k: plain(v) for k, v in value.items()}
     if isinstance(value, (tuple, list)):
-        return tuple(plain(v) for v in value)
+        # Pixel and ENU histories commonly contain plain numeric pairs.
+        # These leaves are immutable after conversion, even if the input was a list.
+        if len(value) == 2 and type(value[0]) in (int, float) and type(value[1]) in (int, float):
+            return tuple(value)
+        return tuple(map(plain, value))
     if value is None or isinstance(value, (str, bytes, bool, int, float)):
         return value
     if hasattr(value, "__dict__"):
@@ -304,8 +310,12 @@ def freeze_egress_views(frame):
     """
     with stage("egress.freeze_metadata"):
         metadata = {
-            k: plain(v) for k, v in vars(frame).items() if k not in DROP_FRAME_FIELDS
+            k: plain(v) for k, v in vars(frame).items()
+            if k not in DROP_FRAME_FIELDS and k != "runtime_map_bundle"
         }
+        # Map matching is complete in the tracker. Both consumers use the
+        # per-frame map version and per-track match facts, not the source geometry.
+        metadata["runtime_map_bundle"] = None
     active = getattr(frame, "active_tracks", None)
     if active is None:
         active = getattr(frame, "buffer_tracks", None) or {}
@@ -753,15 +763,17 @@ class DeltaTracks:
         self.completed_ids = DiskIdentities(self.disk, 'completed')
         self.discarded_ids = DiskIdentities(self.disk, 'discarded')
         self.retired = {}
+        from services.TrajectorySpoolIndex import PointBlocks
+        self.blocks = PointBlocks(Path(root) if root else Path(self.disk.execute('PRAGMA database_list').fetchone()[2]).parent)
 
     def append(self, value):
         self.append_batch([value])
 
     def append_batch(self, values):
         """Validate a packet before writing; keep the journal as the ACK boundary."""
-        from services.TrajectorySpoolIndex import DiskArray
+        from services.TrajectorySpoolIndex import BlockArray
 
-        staged, writes, updates = {}, [], []
+        staged = {}
         for value in values:
             key = value["track_id"]
             if key not in staged:
@@ -769,36 +781,24 @@ class DeltaTracks:
                 if row is None:
                     if key in self.completed_ids or key in self.discarded_ids:
                         raise ValueError("points appended to closed trajectory")
-                    row = {k: DiskArray(self.disk, key, k) for k in POINT_FIELDS}
+                    row = {k: BlockArray(self.blocks, key, k) for k in POINT_FIELDS}
                 times = row["trajectory_timestamps_sec"]
                 staged[key] = (row, len(row["trajectory_px"]), times[-1] if len(times) else None)
             row, start, last_time = staged[key]
             self._validate_append(value, start, last_time)
             arrays = value["arrays"]
             count = len(arrays["trajectory_px"])
+            staged[key] = (row, start + count, arrays["trajectory_timestamps_sec"][-1])
+        if not staged:
+            return
+        with audit_stage("egress.block_append", rows=len(values)):
+            normalized = self.blocks.append_batch(values)
+        for value, arrays in zip(values, normalized):
+            row = staged[value["track_id"]][0]
             for field in POINT_FIELDS:
                 array = row[field]
-                record, tail = array.prepare(arrays[field], start)
-                writes.append(record)
-                updates.append((array, count, tail))
-            staged[key] = (row, start + count, arrays["trajectory_timestamps_sec"][-1])
-        if not writes:
-            return
-        # An outer transaction already spans the private index until EOF. Do not
-        # accidentally make RELEASE of an outermost savepoint commit each packet.
-        if not self.disk.in_transaction:
-            self.disk.execute("BEGIN")
-        self.disk.execute("SAVEPOINT points_packet")
-        try:
-            with audit_stage("egress.sql_insert", rows=len(writes)):
-                self.disk.executemany("INSERT INTO arrays VALUES (?,?,?,?,?)", writes)
-        except BaseException:
-            self.disk.execute("ROLLBACK TO points_packet")
-            raise
-        finally:
-            self.disk.execute("RELEASE points_packet")
-        for array, count, tail in updates:
-            array.accept(count, tail)
+                points = arrays[field]
+                array.accept(len(points), points[-array.TAIL_POINTS:])
         self.rows.update((key, state[0]) for key, state in staged.items())
 
     @staticmethod
@@ -834,13 +834,22 @@ class DeltaTracks:
         key = value["track_id"]
         if key in self.completed_ids:
             raise ValueError("duplicate trajectory close")
-        row = self.rows.pop(key, None)
+        row = self.rows.get(key)
         if row is None or len(row["trajectory_px"]) != value["point_count"]:
             raise ValueError("trajectory close point count mismatch")
         if str(value["metadata"].get("track_id")) != key:
             raise ValueError("trajectory close identity mismatch")
-        row = {k: list(values) for k, values in row.items()}
-        self.disk.execute("DELETE FROM arrays WHERE track=?", (key,))
+        # A block contains all aligned fields. Verify and decode it once.
+        row = {field: [] for field in POINT_FIELDS}
+        for block in self.blocks.records(key):
+            if block["start"] != len(row["trajectory_px"]):
+                raise ValueError("trajectory close block sequence gap")
+            for field in POINT_FIELDS:
+                row[field].extend(block["arrays"][field])
+        if any(len(points) != value["point_count"] for points in row.values()):
+            raise ValueError("trajectory close block count mismatch")
+        self.rows.pop(key)
+        self.blocks.heads.pop(key, None)
         row.update(value["metadata"])
         classifier = row.pop('_deferred_turn_classifier', None)
         if classifier and not row.get('turn_behavior'):
@@ -1054,26 +1063,10 @@ def register_event_windows(archive, frame):
 
 def run_egress(queue, tracker_acks, show_acks, config, root, ready_event=None):
     from nodes.KafkaProducerNode import KafkaProducerNode
-    from nodes.GeoJsonExportNode import GeoJsonExportNode
 
     producer = (
         KafkaProducerNode(config) if config["pipeline"]["send_info_kafka"] else None
     )
-    geojson = GeoJsonExportNode(config)
-    if (
-        producer is not None
-        and producer.trajectory_archive is not None
-        and producer.trajectory_archive.sampling_policy is not None
-    ):
-        # GeoJSON is a spatial-only derivative, not the replay/business source.
-        geojson.simplify_tolerance_m = (
-            min(
-                geojson.simplify_tolerance_m,
-                producer.trajectory_archive.sampling_policy["enu_error_m"],
-            )
-            if producer.trajectory_archive.sampling_policy["enabled"]
-            else 0.0
-        )
     journal = PacketJournal(root)
     tracks = DeltaTracks(root, cache_kib=config["pipeline"].get("egress_sqlite_cache_kib", 16384))
     frames = {}
@@ -1141,8 +1134,6 @@ def run_egress(queue, tracker_acks, show_acks, config, root, ready_event=None):
             or producer.trajectory_archive.sampling_policy is None
         ):
             legacy_completed_export(frame.completed_tracks)
-        with stage("egress.geojson"):
-            geojson.process(frame)
         if producer is not None:
             archive = producer.trajectory_archive
             if archive is not None:
@@ -1255,6 +1246,7 @@ def run_egress(queue, tracker_acks, show_acks, config, root, ready_event=None):
             for key in list(tracks.retired):
                 if key not in referenced:
                     del tracks.retired[key]
+                    tracks.blocks.heads.pop(key, None)
             if len(ends) == 2:
                 if (
                     frames
@@ -1275,8 +1267,6 @@ def run_egress(queue, tracker_acks, show_acks, config, root, ready_event=None):
                     or producer.trajectory_archive.sampling_policy is None
                 ):
                     legacy_completed_export(flush.completed_tracks, thin=False)
-                geojson.process(flush)
-                geojson.process(eof)
                 if producer is not None:
                     producer.publish_completed_tracks(flush)
                     with stage("egress.seal"):
@@ -1313,11 +1303,9 @@ def run_egress(queue, tracker_acks, show_acks, config, root, ready_event=None):
                 producer.publisher.close(timeout_sec=1.0)
         raise
     finally:
-        close_features=getattr(getattr(geojson,'_collected_tracks',None),'close',None)
-        if close_features is not None:
-            close_features()
         tracks.disk.commit()
         tracks.disk.close()
+        tracks.blocks.close()
         journal.close(success)
 
 

@@ -81,7 +81,8 @@ def publish_segment(producer, frame, segment):
         message = json.loads(message_path.read_text())
     else:
         _atomic_json(directory / "raw" / (key + ".json"), segment)
-        journey = _journey_from_segment(_combine_segments([segment]), start, True)
+        journey = _journey_from_segment(_combine_segments([segment]), start, True, archive.lane_model(producer.mission_id), archive.lane_change_for(producer.mission_id))
+        archive.save_lane_model(producer.mission_id)
         journey["source_runtime_track_ids"] = [track]
         journey["track_id"] = track
         journey["reid_evidence"] = []
@@ -90,7 +91,7 @@ def publish_segment(producer, frame, segment):
             clock = producer._canonical_envelope("uav_track_complete", {}, frame)
             basis = (
                 datetime.fromisoformat(clock["occurred_at"])
-                - timedelta(seconds=float(frame.timestamp) - start)
+                - timedelta(milliseconds=clock["data"]["offset_ms"])
             ).isoformat()
             manifest["incremental_time_basis"] = basis
             _atomic_json(directory / "manifest.json", manifest)

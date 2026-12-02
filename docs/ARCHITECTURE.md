@@ -6,6 +6,16 @@
 
 # ARCHITECTURE.md — TrafficAnalyzer 系统架构
 
+## 2026-12-01 空间导出移至PG查询端
+
+正式三worker及四worker入口移除GeoJsonExportNode/SpatialFeatureSpool派生导出，结束轨迹不再为GeoJSON累计驻留。Platform的PostgresTrajectoryGeoJSON按路口和Mission在只读一致性快照中分批读取既有轨迹点，生成临时文件并流式下载；不读取worker磁盘、不改变可靠归档和Kafka→PG链路。旧导出工具仅作历史独立测试保留。见PG_GEOJSON_EXPORT_20261201.md。
+
+## 2026-12-01 分模式分析与调度
+
+ImageMotionEstimationNode内的FlightModePolicy先分类遥测，FlightGeoReferenceNode复用FrameElement.flight_phase_snapshot，避免重复推进状态。auto_hover_off仅关闭视觉估计和关联warp，保留相邻参考图、地理锚点/位移及当前世界投影；telemetry_pose质量依据显式记录。该候选策略尚未通过真实xqh身份一致性门槛，默认always_visual。
+
+TrackerInfoUpdateNode维护处理帧调度；位置/时间/轨迹/类别原始观测逐帧记录，派生投票、速度和冲突按独立间隔执行，默认均1。冲突执行帧强制刷新依赖；新轨迹按对象刷新，模式/质量/时间边界刷新。原生三进程手停优先通过reader EOF排空。生产换道开关同时控制在线和归档，Mission冻结配置供恢复。无新进程、Topic或DDL；见FPS_MODES_VALIDATION_20261201.md。
+
 ## 2026-11-03 Mac三进程显示边界有界化
 
 Mac/MPS仍为reader、tracker、show三个worker。tracker完成全部业务计算、GeoJSON与Kafka/归档后，通过PipelineEgress.freeze_display_frame创建独立FrameElement显示快照，沿用图像共享内存及EOF。只复制ShowNode需要的轨迹ID、道路/速度标签、成熟资格、30点像素尾迹及显示association字段；保留帧级冲突/执法待发信封。分析端完整历史及归档不裁剪。四worker的通用freeze_frame仍保留统计所需元数据与坐标尾部；display_only仅供已完成分析的显示边界。详见LOCAL_FPS_REGRESSION_20261103.md。
@@ -1185,3 +1195,29 @@ ARM64驱动补充：用户提供`deploy/highgo-reference/libpq.so.5`，已核实
 `PIPELINE_PERF_AUDIT=1`为显式诊断模式，worker按30秒窗口记录阶段总耗时/计数及最近最多4096个样本的P50/P95/P99；详细SQL/JSON/journal刷盘和合流探针默认关闭。`EGRESS_STATUS.committed`为P4本地业务处理结束水位，tracker/show仍为输入水位，Kafka实际交付和PG事务回执独立。见[FPS_REGRESSION_AUDIT_20261105.md](FPS_REGRESSION_AUDIT_20261105.md)。
 
 2026-11-05页面抖动补充：P4轨迹索引页缓存预算显式配置为`pipeline.egress_sqlite_cache_kib`，默认16384KiB、上限65536KiB，2048可恢复之前预算；仅新连接生效，持久ACK/journal/SQLite同步策略不变。预算不等于整个RSS硬上限。实测及未验收项见[FPS_PAGE_FLUCTUATION_20261105.md](FPS_PAGE_FLUCTUATION_20261105.md)。
+
+## 2026-11-06 追加式点块索引与本机验收
+
+DeltaTracks的新任务点数组改用单一trajectory-points.blocks：同轨增量七字段合一、前块指针、长度及SHA-256，先校验整包再顺序追加，写入失败截回边界且不更新头/计数/尾缓存。PacketJournal仍为fsync/ACK权威，私有SQLite身份及包哈希保持；128点尾缓存、完整历史、关闭物化和双EOF不变。close及无挂起帧引用的retired释放内存头，原始块和旧归档保留。
+
+scripts/rebuild_egress_points.py只接受可信本机journal并向新目录重建，拒绝损坏/截断/序号/身份冲突，不发布业务消息、不覆盖失败现场。完整journal自动补偿链尚需验收，不能把重建工具等同于送达闭环。
+
+## 2026-11-13 模型输出边界
+
+utils_local/model_outputs.py集中处理二维有限坐标、有界执法快照及换道边界车道装饰。检测算法与显示分离：路网匹配之后只装饰已存在的换道候选，不反馈关联/身份；Platform校验执法可选输出并复用原JSON事实，Console的ModelOutputs组件负责两类模型结果呈现，无新Topic/DDL或外部平台伪联动。
+
+## 2026-11-13 无路网轨迹车道带
+
+utils_local/trajectory_lanes.py为共享推断边界：对换道前后稳定窗口拟合局部中心线，再按行进方向、横向距离及纵向邻近范围聚合；编号不因新车加入重新排列。默认最多128条车道带，每带最多64个轨迹身份支持，重复同一轨迹不增加票数。在线LaneChangeDetectionNode保留独立20秒/512点有界历史，避免速度节点短窗裁剪导致换道证据消失；坐标系切换/源时间倒退/观测缺口分开处理，退场与EOF释放历史。
+
+归档按Mission缓存模型，以trajectory-lanes.json原子保存变化后的模型及参数/版本/修订；无新推断或重复观察不增加写盘。增量归档先保存模型后冻结消息，恢复复用既有消息字节/身份；普通数据库启动无新增DDL。编号由lane_model_id限定，在线运行模型与Mission归档模型各自拥有状态；历史封存文件不批量改写。
+
+
+## 2026-12-02 离线检测结果与拍摄时钟
+
+Platform 在离线子进程启动前验证素材字节身份和拍摄时钟，并先提交本轮的数据库写入资格。检测子进程使用冻结时钟，生产入口仍为 `main_optimized.py`。入库和后台聚合依照相同事务锁与退役状态保护清理。
+
+详见 [运行与验收记录](OFFLINE_RECORDING_RESULTS_20261202.md)。
+## 2026-12-02 本机与生产四进程对齐
+
+用户确认生产现场版本 `2026.11.05.1`。本机新 Mission 使用 reader/检测、跟踪/在线分析、显示/证据、Kafka/轨迹归档四个 worker，开启事件保真采样。本机原生 MPS 与生产 Ascend 分别测量性能。四进程快照携带地图版本和车辆匹配事实，固定地图几何仅在跟踪侧消费。详情见 [四进程优化与验证](LOCAL_FOUR_WORKER_20261202.md)。

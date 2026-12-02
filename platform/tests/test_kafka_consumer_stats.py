@@ -80,6 +80,20 @@ class _ReplayStore:
 
 
 class KafkaConsumerStatsTest(unittest.IsolatedAsyncioTestCase):
+    async def test_persisted_replay_relations_and_chunks_complete_dispatch(self):
+        ws, store = _RecordingWS(), _ReplayStore()
+        service = KafkaConsumerService(
+            "localhost:9092", "test", "uav_.*", ws,
+            metric_store=store, dispatch_realtime=True,
+        )
+        for kind, topic in [("uav_track_chunk", "uav_track_chunks"), ("uav_track_relation", "uav_track_relations")]:
+            await service._process_message({
+                "msg_type": kind, "message_id": kind, "source_system": "uav_traffic_analyzer_ai",
+                "data": {"mission_id": "MSN-1", "inter_id": "I-1"},
+            }, topic, 0, 1)
+        self.assertEqual([item[1] for item in store.dispatched], ["uav_track_chunk", "uav_track_relation"])
+        self.assertEqual(ws.messages, [])
+
     async def test_replay_mission_is_marked_dispatched_without_realtime_projection(self):
         ws = _RecordingWS()
         store = _ReplayStore()

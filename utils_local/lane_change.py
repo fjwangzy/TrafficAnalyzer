@@ -35,7 +35,9 @@ def detect_lane_change(
     ``observations`` are ``(x, y, source_time_sec)`` in one fixed reference
     frame.  Callers choose ENU or a motion-compensated pixel coordinate system.
     """
-    rows = sorted((float(x), float(y), float(t)) for x, y, t in observations)
+    rows = sorted(((float(x), float(y), float(t)) for x, y, t in observations), key=lambda row: row[2])
+    if any(not all(math.isfinite(v) for v in row) for row in rows):
+        return None
     if len(rows) < 7 or any(b[2] <= a[2] for a, b in zip(rows, rows[1:])):
         return None
     points = np.asarray([(x, y) for x, y, _ in rows], dtype=float)
